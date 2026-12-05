@@ -4,7 +4,7 @@
 
 ## 安装
 
-需要 Apple Silicon Mac 和 macOS 14 Sonoma 或更高版本。打开 `YunX-0.1.0-macOS-arm64.dmg`，把 `YunX.app` 拖入「应用程序」，再从「应用程序」打开。DMG 内含磁力下载所需的 Gopeed 辅助程序。0.1.0 使用 Apple Development 签名，尚未经过 Apple 公证。 [GitHub Releases](https://github.com/GuZhengSVT/YunX-macOS/releases)
+需要 Apple Silicon Mac 和 macOS 14 Sonoma 或更高版本。打开下载的 arm64 DMG，把 `YunX.app` 拖入「应用程序」，再从「应用程序」打开。DMG 内含磁力下载所需的 Gopeed 辅助程序。各版本的下载、签名及公证状态见发布说明。 [GitHub Releases](https://github.com/GuZhengSVT/YunX-macOS/releases)
 
 ## 使用
 
@@ -35,7 +35,7 @@ bash scripts/build_app.sh
 bash scripts/package_dmg.sh
 ```
 
-应用与磁盘镜像位于 `build/YunX.app` 和 `build/YunX-0.1.0-macOS-arm64.dmg`。签名、公证及验收命令见[打包与测试记录](docs/packaging-and-testing.md)。
+应用与磁盘镜像位于 `build/YunX.app` 和 `build/YunX-<版本>-macOS-arm64.dmg`。签名、公证及验收命令见[打包与测试记录](docs/packaging-and-testing.md)。
 
 ## 上游与许可证
 

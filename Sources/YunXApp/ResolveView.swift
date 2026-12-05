@@ -238,7 +238,7 @@ public struct ResolveView: View {
         } else if let vp = VideoPlatform.from(name: bookmark.platform) {
             PlatformBadge.forVideo(vp)
         } else {
-            PlatformBadge(title: "收藏", shortCode: "LNK", color: .indigo, symbolName: "bookmark.fill")
+            PlatformBadge(title: "收藏", color: .indigo, symbolName: "bookmark.fill")
         }
     }
 }

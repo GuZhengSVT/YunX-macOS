@@ -39,6 +39,7 @@ cp "$ROOT_DIR/Helper/YunXGopeedHelper/YunXGopeedHelper" "$HELPERS_DIR/YunXGopeed
 chmod +x "$HELPERS_DIR/YunXGopeedHelper"
 
 cp "$BUILD_DIR/AppIcon.icns" "$RES_DIR/AppIcon.icns"
+ditto "$BIN_DIR/YunXMacOS_YunXApp.bundle" "$RES_DIR/YunXMacOS_YunXApp.bundle"
 cp "$ROOT_DIR/LICENSE" "$LICENSES_DIR/LICENSE"
 cp "$ROOT_DIR/licenses/GPL-3.0-gopeed.txt" "$LICENSES_DIR/GPL-3.0-gopeed.txt"
 cp "$ROOT_DIR/Resources/Info.plist.template" "$CONTENTS_DIR/Info.plist"

@@ -33,7 +33,8 @@ let package = Package(
         ),
         .executableTarget(
             name: "YunXApp",
-            dependencies: ["YunXCore", "YunXEngine", "YunXPlatforms"]
+            dependencies: ["YunXCore", "YunXEngine", "YunXPlatforms"],
+            resources: [.process("Resources/PlatformLogos")]
         ),
         .testTarget(
             name: "YunXTests",

@@ -48,7 +48,8 @@ bash scripts/build_app.sh
 bash scripts/package_dmg.sh
 
 app="$PWD/build/YunX.app"
-dmg="$PWD/build/YunX-0.1.0-macOS-arm64.dmg"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+dmg="$PWD/build/YunX-$version-macOS-arm64.dmg"
 hdiutil verify "$dmg"
 plutil -lint "$app/Contents/Info.plist"
 codesign --verify --deep --strict --verbose=2 "$app"
@@ -72,7 +73,8 @@ profile='YOUR_NOTARY_PROFILE'
 CODESIGN_IDENTITY="$identity" NOTARY_PROFILE= bash scripts/build_app.sh
 CODESIGN_IDENTITY="$identity" NOTARY_PROFILE="$profile" bash scripts/package_dmg.sh
 
-dmg="$PWD/build/YunX-0.1.0-macOS-arm64.dmg"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PWD/build/YunX.app/Contents/Info.plist")"
+dmg="$PWD/build/YunX-$version-macOS-arm64.dmg"
 codesign --verify --verbose=2 "$dmg"
 xcrun stapler validate "$dmg"
 spctl --assess --type open --context context:primary-signature -vv "$dmg"

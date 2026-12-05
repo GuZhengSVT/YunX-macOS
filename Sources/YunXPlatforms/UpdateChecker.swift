@@ -40,7 +40,7 @@ public struct AppUpdateRelease: Identifiable, Equatable, Sendable {
 /// 应用版本更新检查器（基于 GitHub Releases）
 public final class UpdateChecker: Sendable {
     public static let defaultRepoSlug = "GuZhengSVT/YunX-macOS"
-    public static let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+    public static let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.1"
 
     private let httpClient: HTTPClient
     private let settings: SettingsStore

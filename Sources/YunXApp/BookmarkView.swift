@@ -156,7 +156,7 @@ public struct BookmarkView: View {
         } else if let vp = VideoPlatform.from(name: item.platform) {
             PlatformBadge.forVideo(vp)
         } else {
-            PlatformBadge(title: "链接", shortCode: "LNK", color: .indigo, symbolName: "bookmark.fill")
+            PlatformBadge(title: "链接", color: .indigo, symbolName: "bookmark.fill")
         }
     }
 }
