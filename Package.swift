@@ -38,7 +38,7 @@ let package = Package(
         ),
         .testTarget(
             name: "YunXTests",
-            dependencies: ["YunXCore", "YunXEngine", "YunXPlatforms"]
+            dependencies: ["YunXCore", "YunXEngine", "YunXPlatforms", "YunXApp"]
         )
     ]
 )

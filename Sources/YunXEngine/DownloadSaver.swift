@@ -13,13 +13,38 @@ public struct DownloadDestination: Sendable {
         self.stagingURL = stagingURL
     }
 
-    public func commit() throws {
+    @discardableResult
+    public func commit() throws -> URL {
         let dir = finalURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: finalURL.path) {
-            try FileManager.default.removeItem(at: finalURL)
+        var target = finalURL
+        // 同名任务可能同时选中一个空闲路径。排他重命名避免覆盖已经完成的文件。
+        for _ in 0..<16 {
+            if renamex_np(stagingURL.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
+            let code = errno
+            guard code == EEXIST else {
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            target = DownloadSaver.pickConflictFreeURL(in: dir, fileName: finalURL.lastPathComponent)
         }
-        try FileManager.default.moveItem(at: stagingURL, to: finalURL)
+        throw CocoaError(.fileWriteFileExists)
+    }
+
+    public func commitPair(video: URL) throws -> (image: URL, video: URL) {
+        let folder = finalURL.deletingLastPathComponent()
+        for candidate in DownloadSaver.nameCandidates(fileName: finalURL.lastPathComponent) {
+            let image = folder.appendingPathComponent(candidate)
+            let movie = image.deletingPathExtension().appendingPathExtension("mp4")
+            if FileManager.default.fileExists(atPath: movie.path) { continue }
+            if renamex_np(stagingURL.path, image.path, UInt32(RENAME_EXCL)) != 0 {
+                if errno == EEXIST { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if renamex_np(video.path, movie.path, UInt32(RENAME_EXCL)) == 0 { return (image, movie) }
+            let code = errno
+            try FileManager.default.removeItem(at: image)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        throw CocoaError(.fileWriteFileExists)
     }
 
     public func abort() {
@@ -33,15 +58,18 @@ public enum DownloadSaver {
     private static let staleAgeSeconds: TimeInterval = 3600
 
     public static func prepareDestination(baseDir: URL, relativeFileName: String) throws -> DownloadDestination {
-        let safe = DownloadPathPolicy.sanitize(relativeFileName, fallbackName: "download")
-            ?? SafeRelativePath(fileName: "download", relativeDirectory: "")
-        let targetDir: URL
-        if safe.relativeDirectory.isEmpty {
-            targetDir = baseDir
-        } else {
-            targetDir = baseDir.appendingPathComponent(safe.relativeDirectory, isDirectory: true)
+        guard let safe = DownloadPathPolicy.sanitize(relativeFileName) else {
+            throw YunXError.invalidArgument("下载路径无效")
         }
-        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        var targetDir = baseDir.resolvingSymlinksInPath()
+        for segment in safe.relativeDirectory.split(separator: "/") {
+            targetDir = targetDir.appendingPathComponent(String(segment), isDirectory: true).resolvingSymlinksInPath()
+            guard DownloadPathPolicy.isContained(base: baseDir, candidate: targetDir) else {
+                throw YunXError.invalidArgument("目标目录超出下载目录")
+            }
+            try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        }
 
         let finalURL = pickConflictFreeURL(in: targetDir, fileName: safe.fileName)
         let stagingName = "\(pendingPrefix)\(UUID().uuidString)_\(safe.fileName)"

@@ -8,6 +8,7 @@ import YunXPlatforms
 
 public struct MainSidebarView: View {
     @ObservedObject public var model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     private var activeTaskCount: Int {
         model.tasks.filter { $0.status == .downloading || $0.status == .pending }.count
@@ -76,6 +77,15 @@ public struct MainSidebarView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .onAppear {
+            model.downloadNotifications.bind(model) { [openWindow] in
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        .sheet(isPresented: $model.showAddManualDownloadSheet) {
+            AddManualDownloadSheet(model: model, initialUrl: model.manualDownloadInitialUrl)
+        }
         .sheet(item: $model.pendingDownloadLinkPrompt) { prompt in
             DownloadLinkSheet(model: model, prompt: prompt)
         }
@@ -112,6 +122,8 @@ public struct MainSidebarView: View {
             DownloadQueueView(model: model)
         case .tab(.bookmarks):
             BookmarkView(model: model)
+        case .tab(.history):
+            ResolveHistoryView(model: model)
         case .personalDrive(let plat):
             PersonalDriveBrowserView(model: model, platform: plat)
         }

@@ -5,8 +5,8 @@ import SwiftUI
 import YunXCore
 
 private enum DownloadEntry: Identifiable {
-    case single(DownloadTaskRecord, sortTime: Int64)
-    case folderGroup(key: String, tasks: [DownloadTaskRecord], sortTime: Int64)
+    case single(DownloadTaskSummary, sortTime: Int64)
+    case folderGroup(key: String, tasks: [DownloadTaskSummary], sortTime: Int64)
 
     var id: String {
         switch self {
@@ -26,7 +26,7 @@ public struct DownloadQueueView: View {
     @ObservedObject public var model: AppModel
 
     @State private var expandedGroups: Set<String> = []
-    @State private var deleteTarget: DownloadTaskRecord?
+    @State private var deleteTarget: DownloadTaskSummary?
     @State private var deleteLocalFileOnSingle = false
     @State private var showDeleteAllConfirm = false
     @State private var deleteLocalFilesOnAll = false
@@ -34,7 +34,7 @@ public struct DownloadQueueView: View {
 
     private var entries: [DownloadEntry] {
         var singles: [DownloadEntry] = []
-        var grouped: [String: [DownloadTaskRecord]] = [:]
+        var grouped: [String: [DownloadTaskSummary]] = [:]
         for task in model.tasks {
             if let slash = task.fileName.firstIndex(of: "/") {
                 let folder = String(task.fileName[..<slash])
@@ -180,7 +180,7 @@ public struct DownloadQueueView: View {
 
     private var remoteTempDisclosureSection: some View {
         let reviewCount = model.tempItems.filter { $0.cleanupState == .needsReview }.count
-        let pendingCount = model.tempItems.filter { $0.cleanupState == .pending }.count
+        let pendingCount = model.tempItems.filter { $0.cleanupState == .pending || $0.cleanupState == .failedRetryable }.count
         return DisclosureGroup(isExpanded: $showTempPanel) {
             VStack(spacing: 6) {
                 ForEach(model.tempItems) { item in
@@ -202,7 +202,7 @@ public struct DownloadQueueView: View {
                             .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if item.cleanupState != .cleaned {
+                        if item.cleanupState == .failedRetryable || item.cleanupState == .pending {
                             Button("重试清理") {
                                 Task { await model.retryTempCleanup(item) }
                             }
@@ -247,7 +247,7 @@ public struct DownloadQueueView: View {
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
     }
 
-    private func folderGroupCard(name: String, tasks: [DownloadTaskRecord]) -> some View {
+    private func folderGroupCard(name: String, tasks: [DownloadTaskSummary]) -> some View {
         let isExpanded = expandedGroups.contains(name)
         let doneCount = tasks.filter { $0.status == .completed }.count
         let anyMerging = tasks.contains { (model.statsById[$0.id]?.mergePercent ?? -1) >= 0 }
@@ -307,9 +307,9 @@ public struct DownloadQueueView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.15)))
     }
 
-    private func taskCard(_ task: DownloadTaskRecord, displayTitle: String) -> some View {
+    private func taskCard(_ task: DownloadTaskSummary, displayTitle: String) -> some View {
         let stats = model.statsById[task.id]
-        let isMagnet = MagnetLink.isMagnet(task.url)
+        let isMagnet = task.platform == DownloadPlatform.magnet
         let mergePct = stats?.mergePercent ?? -1
         let isActive = task.status == .downloading || task.status == .pending
 
@@ -353,13 +353,17 @@ public struct DownloadQueueView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.14)))
         .contextMenu {
             Button("复制下载链接") {
+                guard let record = try? model.database.fetchTask(id: task.id) else {
+                    model.showToast("读取下载链接失败")
+                    return
+                }
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(task.url, forType: .string)
+                NSPasteboard.general.setString(record.url, forType: .string)
                 model.showToast("已复制链接")
             }
             if task.status == .completed, !task.savePath.isEmpty {
                 Button("在 Finder 中显示") {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: task.savePath)])
+                    NSWorkspace.shared.activateFileViewerSelecting(task.savedURLs)
                 }
             }
             Button("重新下载") {
@@ -371,6 +375,7 @@ public struct DownloadQueueView: View {
                     }
                 }
             }
+            .disabled(isActive)
             Divider()
             Button("删除任务", role: .destructive) {
                 deleteLocalFileOnSingle = false
@@ -380,7 +385,7 @@ public struct DownloadQueueView: View {
     }
 
     @ViewBuilder
-    private func statusPill(for task: DownloadTaskRecord, mergePercent: Int) -> some View {
+    private func statusPill(for task: DownloadTaskSummary, mergePercent: Int) -> some View {
         let label = mergePercent >= 0 ? "合轨 \(mergePercent)%" : task.status.displayText
         let color: Color = {
             if mergePercent >= 0 { return .pink }
@@ -399,7 +404,7 @@ public struct DownloadQueueView: View {
             .foregroundStyle(color)
     }
 
-    private func subtitleText(task: DownloadTaskRecord, stats: DownloadStats?, isMagnet: Bool, mergePct: Int) -> String {
+    private func subtitleText(task: DownloadTaskSummary, stats: DownloadStats?, isMagnet: Bool, mergePct: Int) -> String {
         if task.status == .failed {
             return task.errorMsg.isEmpty ? "下载失败" : task.errorMsg
         }
@@ -433,7 +438,7 @@ public struct DownloadQueueView: View {
     }
 
     @ViewBuilder
-    private func inlineButtons(for task: DownloadTaskRecord) -> some View {
+    private func inlineButtons(for task: DownloadTaskSummary) -> some View {
         HStack(spacing: 6) {
             switch task.status {
             case .downloading, .pending:
@@ -457,7 +462,7 @@ public struct DownloadQueueView: View {
             case .completed:
                 if !task.savePath.isEmpty {
                     Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: task.savePath)])
+                        NSWorkspace.shared.activateFileViewerSelecting(task.savedURLs)
                     } label: { Label("打开位置", systemImage: "folder") }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

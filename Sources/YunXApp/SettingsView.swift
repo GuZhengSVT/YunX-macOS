@@ -40,8 +40,10 @@ private struct DownloadSettingsTab: View {
     @State private var defaultThreads: Int = 32
     @State private var platformThreads: [CloudPlatform: Int] = [:]
     @State private var quarkNoSave: Bool = true
+    @State private var baidu = BaiduP2PSettings()
     @State private var batchFolder: Bool = true
     @State private var mediaDetailed: Bool = false
+    @State private var vivoMotionPair = false
     @State private var multiAccount: Bool = false
     @State private var multiSource: Bool = false
 
@@ -131,6 +133,9 @@ private struct DownloadSettingsTab: View {
                     .onChange(of: batchFolder) { _, v in model.settings.batchDownloadFolderEnabled = v }
                 Toggle("视频与图集使用详细媒体命名（平台_作者_标题_时间_序号）", isOn: $mediaDetailed)
                     .onChange(of: mediaDetailed) { _, v in model.settings.mediaNamingDetailed = v }
+                Toggle("实况图导出为 iQOO Neo9S Pro+ 配对文件（JPG + MP4）", isOn: $vivoMotionPair)
+                    .onChange(of: vivoMotionPair) { _, v in model.settings.vivoMotionPair = v }
+                    .help("默认保存为单文件 Motion Photo。配对文件供导入支持该格式的安卓相册使用。")
                 Toggle("启用多账号并发下载 (C1)", isOn: $multiAccount)
                     .onChange(of: multiAccount) { _, v in
                         model.settings.multiAccountDownload = v
@@ -139,6 +144,22 @@ private struct DownloadSettingsTab: View {
                 Toggle("启用单文件多源异账加速 (C2)", isOn: $multiSource)
                     .disabled(!multiAccount)
                     .onChange(of: multiSource) { _, v in model.settings.multiSourceDownload = v }
+            }
+
+            Section("百度网盘") {
+                Toggle("优先使用 P2P 下载（实验性）", isOn: $baidu.enabled)
+                Text("默认使用 HTTPS CDN。P2P 只下载，节点不可用时由 CDN 补齐。节点发现使用 HTTP，会向节点透露 IP 和资源标识。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if baidu.enabled {
+                    Stepper("并发分片数  \(baidu.workers)", value: $baidu.workers, in: 1...32)
+                    Stepper("低速检测窗口  \(baidu.slowSeconds) 秒", value: $baidu.slowSeconds, in: 1...120)
+                    TextField("低速切换阈值（KiB/s）", value: $baidu.slowKiBps, format: .number)
+                    TextField("切换所需的最小剩余大小（KiB）", value: $baidu.minimumRemainingKiB, format: .number)
+                }
+            }
+            .onChange(of: baidu) { _, value in
+                model.settings.baiduP2P = value
+                baidu = model.settings.baiduP2P
             }
 
             Section("各平台下载线程数（迅雷固定锁定 8 线程）") {
@@ -189,8 +210,10 @@ private struct DownloadSettingsTab: View {
             platformThreads[p] = model.settings.downloadThreads(for: p.downloadPlatform)
         }
         quarkNoSave = model.settings.quarkNoSaveDownload
+        baidu = model.settings.baiduP2P
         batchFolder = model.settings.batchDownloadFolderEnabled
         mediaDetailed = model.settings.mediaNamingDetailed
+        vivoMotionPair = model.settings.vivoMotionPair
         multiAccount = model.settings.multiAccountDownload
         multiSource = model.settings.multiSourceDownload
     }
@@ -257,6 +280,8 @@ private struct NetworkSettingsTab: View {
 
 private struct BehaviorSettingsTab: View {
     @ObservedObject var model: AppModel
+    @AppStorage("quick_resolve_menu") private var quickResolveMenu = true
+    @State private var saveHistory = true
 
     @State private var appearance: AppAppearanceMode = .system
     @State private var clipboardSuggest: Bool = true
@@ -279,6 +304,14 @@ private struct BehaviorSettingsTab: View {
             }
 
             Section("便利性与更新选项") {
+                Toggle("在菜单栏显示快捷解析", isOn: $quickResolveMenu)
+                Toggle("后台下载完成或失败时通知我", isOn: Binding(
+                    get: { model.notificationsEnabled },
+                    set: { enabled in Task { await model.setDownloadNotifications(enabled) } }
+                ))
+                .disabled(model.requestingNotifications)
+                Toggle("在本机记录解析历史（含分享提取码，最多 200 条）", isOn: $saveHistory)
+                    .onChange(of: saveHistory) { _, v in model.settings.resolveHistoryEnabled = v }
                 Toggle("窗口聚焦时自动识别剪贴板中的链接", isOn: $clipboardSuggest)
                     .onChange(of: clipboardSuggest) { _, v in
                         model.settings.clipboardSuggestEnabled = v
@@ -300,6 +333,7 @@ private struct BehaviorSettingsTab: View {
         .formStyle(.grouped)
         .onAppear {
             appearance = model.settings.appearanceMode
+            saveHistory = model.settings.resolveHistoryEnabled
             clipboardSuggest = model.settings.clipboardSuggestEnabled
             cloudThumbs = model.settings.cloudThumbnails
             acceptPre = model.settings.acceptPrereleaseUpdate
@@ -353,7 +387,7 @@ private struct DiagnosticsAndAboutTab: View {
             }
 
             Section("开源协议与上游致谢") {
-                Text("云析 YunX-macOS 是基于 CYQawa/YunX（commit 0a651c4，AGPL-3.0）构建的原生 macOS 移植版，完全遵循 GNU Affero General Public License v3.0 开源。")
+                Text("云析 YunX-macOS 是基于 CYQawa/YunX（commit efed58f，AGPL-3.0）构建的原生 macOS 移植版，完全遵循 GNU Affero General Public License v3.0 开源。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text("随包独立的命令行磁力辅助引擎 YunXGopeedHelper 基于 GopeedLab/gopeed v2.0.0 构建，采用 GNU General Public License v3.0。")

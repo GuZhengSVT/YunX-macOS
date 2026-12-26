@@ -200,6 +200,42 @@ final class PoliciesAndMediaTests: XCTestCase {
         let ascii = String(decoding: outData, as: UTF8.self)
         XCTAssertTrue(ascii.contains("GCamera:MotionPhoto=\"1\""))
         XCTAssertTrue(ascii.contains("oplus_8388608"))
+
+        let pair = try DownloadSaver.prepareDestination(baseDir: dir, relativeFileName: "live.jpg")
+        let stagedVideo = pair.stagingURL.appendingPathExtension("mp4")
+        try MotionPhotoWriter.writeVivoPair(stillURL: pngURL, motionURL: motionURL, imageOutput: pair.stagingURL, videoOutput: stagedVideo)
+        let oldVideo = dir.appendingPathComponent("live.mp4")
+        try Data([0x11]).write(to: oldVideo)
+        let saved = try pair.commitPair(video: stagedVideo)
+        XCTAssertEqual(saved.image.deletingPathExtension(), saved.video.deletingPathExtension())
+        XCTAssertEqual(try Data(contentsOf: oldVideo), Data([0x11]))
+        let jpg = try Data(contentsOf: saved.image)
+        let mp4 = try Data(contentsOf: saved.video)
+        XCTAssertTrue(jpg.starts(with: [0xff, 0xd8]))
+        XCTAssertTrue(mp4.starts(with: fakeMp4))
+        XCTAssertEqual(jpg.suffix(58), mp4.suffix(58))
+        XCTAssertEqual(String(decoding: jpg.suffix(58).prefix(11), as: UTF8.self), "cameralbum!")
+        XCTAssertTrue(String(decoding: mp4, as: UTF8.self).contains("uuidvivoMediaExtInfo"))
+        let missing = try DownloadSaver.prepareDestination(baseDir: dir, relativeFileName: "incomplete.jpg")
+        try jpg.write(to: missing.stagingURL)
+        XCTAssertThrowsError(try missing.commitPair(video: stagedVideo))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.finalURL.path))
+    }
+
+    func testRemoveMotionPairTogether() async throws {
+        let dir = try makeTempDir("pair")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let image = dir.appendingPathComponent("photo.jpg")
+        let video = dir.appendingPathComponent("photo.mp4")
+        for url in [image, video] { try Data([1]).write(to: url) }
+        let db = try YunXDatabase(path: ":memory:")
+        let id = try db.insertTask(DownloadTaskRecord(url: "sample", fileName: "photo.jpg", status: .completed,
+                                                     savePath: image.path, companionPath: video.path))
+        XCTAssertEqual(try db.fetchTaskSummaries().first?.savedURLs.map(\.path), [image.path, video.path])
+        let manager = DownloadManager(database: db, settings: SettingsStore(), cacheBaseURL: dir)
+        await manager.remove(taskId: id, deleteLocalFile: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: image.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: video.path))
     }
 
     func testMPEGTSAudioDemuxer() throws {
@@ -292,7 +328,7 @@ final class PoliciesAndMediaTests: XCTestCase {
         // 7. 清理结果失败可重试且不影响下载完成态
         let baiduAcct = try accountStore.saveCloudAccount(
             platform: .baidu,
-            credentials: CloudAccountCredentials(cookie: "BDUSS=ok"),
+            credentials: CloudAccountCredentials(cookie: "BDUSS=ok; STOKEN=ok"),
             nickname: "百度测试"
         )
         let baiduFp = try accountStore.accountFingerprint(platform: .baidu, id: baiduAcct.id)!

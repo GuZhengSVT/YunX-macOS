@@ -170,6 +170,7 @@ public struct DownloadLink: Equatable, Sendable {
     public let guestCookie: String
     public let headers: [String: String]
     public let tempTransferId: Int64?
+    public let baiduPlan: BaiduP2PPlan?
 
     public init(
         fid: String,
@@ -180,7 +181,8 @@ public struct DownloadLink: Equatable, Sendable {
         isHls: Bool = false,
         guestCookie: String = "",
         headers: [String: String] = [:],
-        tempTransferId: Int64? = nil
+        tempTransferId: Int64? = nil,
+        baiduPlan: BaiduP2PPlan? = nil
     ) {
         self.fid = fid
         self.filename = filename
@@ -191,6 +193,7 @@ public struct DownloadLink: Equatable, Sendable {
         self.guestCookie = guestCookie
         self.headers = headers
         self.tempTransferId = tempTransferId
+        self.baiduPlan = baiduPlan
     }
 
     public func withTempTransferId(_ id: Int64?) -> DownloadLink {
@@ -203,7 +206,8 @@ public struct DownloadLink: Equatable, Sendable {
             isHls: isHls,
             guestCookie: guestCookie,
             headers: headers,
-            tempTransferId: id
+            tempTransferId: id,
+            baiduPlan: baiduPlan
         )
     }
 }

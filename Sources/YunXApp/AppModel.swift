@@ -12,6 +12,7 @@ public enum MainTab: String, CaseIterable, Identifiable, Sendable {
     case accounts
     case downloads
     case bookmarks
+    case history
 
     public var id: String { rawValue }
 
@@ -21,6 +22,7 @@ public enum MainTab: String, CaseIterable, Identifiable, Sendable {
         case .accounts: return "网盘与账号"
         case .downloads: return "下载管理"
         case .bookmarks: return "收藏夹"
+        case .history: return "解析历史"
         }
     }
 
@@ -30,6 +32,7 @@ public enum MainTab: String, CaseIterable, Identifiable, Sendable {
         case .accounts: return "externaldrive.connected.to.line.below"
         case .downloads: return "arrow.down.circle"
         case .bookmarks: return "bookmark"
+        case .history: return "clock.arrow.circlepath"
         }
     }
 }
@@ -181,7 +184,10 @@ public enum PreviewTextLoader {
 public final class AppModel: ObservableObject {
     public let settings: SettingsStore
     public let database: YunXDatabase
-    public let secretStore: KeychainSecretStore
+    public let secretStore: any SecretStore
+    let downloadNotifications = DownloadNotifications()
+    @Published public private(set) var notificationsEnabled: Bool
+    @Published public private(set) var requestingNotifications = false
     public let accountStore: AccountStore
     public let authBackupManager: AuthBackupManager
     public let tempCoordinator: TempTransferCoordinator
@@ -197,6 +203,7 @@ public final class AppModel: ObservableObject {
     @Published public var linkInput: String = ""
     @Published public var passcodeInput: String = ""
     @Published public var isResolving: Bool = false
+    private(set) var resultRevision = 0
     @Published public var currentOutcome: UnifiedResolveOutcome?
     @Published public var resolveError: String?
     @Published public var clipboardSuggestion: ClipboardSuggestion?
@@ -204,10 +211,13 @@ public final class AppModel: ObservableObject {
     private var lastAutoExtractedLink: String = ""
 
     // Data snapshots
-    @Published public var tasks: [DownloadTaskRecord] = []
+    @Published public var tasks: [DownloadTaskSummary] = []
     @Published public var statsById: [Int64: DownloadStats] = [:]
     @Published public var tempItems: [RemoteTempItem] = []
     @Published public var bookmarks: [BookmarkRecord] = []
+    @Published public private(set) var history: [ResolveHistoryRecord] = []
+    @Published public private(set) var historyLoadFailed = false
+    @Published public private(set) var bookmarkedResources = Set<String>()
     @Published public var cloudAccounts: [CloudPlatform: [CloudAccountRecord]] = [:]
     @Published public var videoAccounts: [VideoPlatform: [VideoAccountRecord]] = [:]
     @Published public var githubToken: String?
@@ -238,12 +248,15 @@ public final class AppModel: ObservableObject {
     private var statsTimer: Timer?
     private var didBootstrap = false
 
-    public init() {
-        let settings = SettingsStore()
+    public convenience init() {
         let dbURL = (try? YunXDatabase.defaultDatabaseURL())
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("yunx.sqlite")
-        let database = try! YunXDatabase(path: dbURL.path)
-        let secretStore = KeychainSecretStore()
+        self.init(database: try! YunXDatabase(path: dbURL.path), settings: SettingsStore(), secretStore: KeychainSecretStore())
+        downloadNotifications.install()
+    }
+
+    init(database: YunXDatabase, settings: SettingsStore, secretStore: any SecretStore) {
+        notificationsEnabled = settings.downloadNotificationsEnabled
         let accountStore = AccountStore(database: database, secretStore: secretStore)
         let authBackupManager = AuthBackupManager(accountStore: accountStore)
         let tempCoordinator = TempTransferCoordinator(database: database, accountStore: accountStore)
@@ -292,8 +305,6 @@ public final class AppModel: ObservableObject {
 
         await downloadManager.performStartupRecovery()
         refreshTasks()
-
-        _ = try? await tempCoordinator.reconcileOnStartup(cleaner: resolveService)
         refreshTempItems()
 
         startStatsPolling()
@@ -331,11 +342,37 @@ public final class AppModel: ObservableObject {
         refreshTasks()
         refreshTempItems()
         refreshBookmarks()
+        refreshHistory()
         refreshAccounts()
     }
 
     public func refreshTasks() {
-        tasks = (try? downloadManager.listTasks()) ?? []
+        do {
+            let updated = try database.fetchTaskSummaries()
+            if notificationsEnabled && !tasks.isEmpty {
+                let active = Set(tasks.filter { $0.status == .downloading || $0.status == .pending }.map(\.id))
+                downloadNotifications.notify(updated.filter { active.contains($0.id) && ($0.status == .completed || $0.status == .failed) })
+            }
+            if tasks != updated { tasks = updated }
+        } catch {
+            DiagnosticLog.shared.warn(.download, "下载队列读取失败")
+        }
+    }
+
+    public func setDownloadNotifications(_ enabled: Bool) async {
+        guard !requestingNotifications else { return }
+        requestingNotifications = true
+        defer { requestingNotifications = false }
+        do {
+            let granted = enabled ? try await downloadNotifications.requestPermission() : false
+            notificationsEnabled = granted
+            settings.downloadNotificationsEnabled = granted
+            if enabled && !granted {
+                showError("请在「系统设置 → 通知 → 云析」中允许通知。", title: "未开启下载通知")
+            }
+        } catch {
+            showError(error.localizedDescription, title: "设置通知失败")
+        }
     }
 
     public func refreshTempItems() {
@@ -344,12 +381,32 @@ public final class AppModel: ObservableObject {
 
     public func refreshBookmarks() {
         bookmarks = (try? database.fetchBookmarks()) ?? []
+        bookmarkedResources = Set(bookmarks.compactMap { ResolveHistoryRecord.resourceID(for: $0.link) })
+    }
+
+    public func refreshHistory() {
+        do {
+            history = try database.fetchHistory()
+            historyLoadFailed = false
+        } catch {
+            historyLoadFailed = true
+        }
+    }
+
+    public func bookmarkHistory(_ entry: ResolveHistoryRecord) {
+        do {
+            let added = try database.bookmarkHistory(entry)
+            refreshBookmarks()
+            showToast(added ? "已添加到收藏夹" : "已收藏过这个链接")
+        } catch {
+            showError(error.localizedDescription, title: "收藏失败")
+        }
     }
 
     public func refreshAccounts() {
         var cMap = [CloudPlatform: [CloudAccountRecord]]()
         for p in CloudPlatform.allCases {
-            cMap[p] = (try? accountStore.listCloudAccounts(for: p)) ?? []
+            cMap[p] = (try? accountStore.availableCloudAccounts(for: p)) ?? []
         }
         cloudAccounts = cMap
 
@@ -457,9 +514,7 @@ public final class AppModel: ObservableObject {
     public func applyClipboardAndResolve() {
         guard let suggestion = clipboardSuggestion else { return }
         linkInput = suggestion.rawText
-        if !suggestion.extractedPasscode.isEmpty {
-            passcodeInput = suggestion.extractedPasscode
-        }
+        passcodeInput = suggestion.extractedPasscode
         clipboardSuggestion = nil
         Task { await startResolve() }
     }
@@ -467,7 +522,13 @@ public final class AppModel: ObservableObject {
     // MARK: - Resolve Actions
 
     public func startResolve(overrideInput: String? = nil, overridePasscode: String? = nil) async {
-        if let overrideInput { linkInput = overrideInput }
+        guard !isResolving else { return }
+        if let overrideInput {
+            clearResolveResult()
+            linkInput = overrideInput
+            passcodeInput = ""
+            clipboardSuggestion = nil
+        }
         if let overridePasscode { passcodeInput = overridePasscode }
         let input = linkInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty else {
@@ -481,39 +542,55 @@ public final class AppModel: ObservableObject {
 
         do {
             let outcome = try await resolveService.resolve(input: input, passcode: passcodeInput)
-            switch outcome {
-            case .magnet(let url, _):
-                manualDownloadInitialUrl = url
-                showAddManualDownloadSheet = true
-            case .directHttp(let url, _, _):
-                manualDownloadInitialUrl = url
-                showAddManualDownloadSheet = true
-            case .githubDirectFile(let link, let fallback):
-                do {
-                    _ = try await downloadManager.enqueue(
-                        url: link.downloadUrl,
-                        fileName: link.filename,
-                        headers: link.headers,
-                        platform: SharePlatform.github.downloadPlatform,
-                        expectedSize: link.size,
-                        fallbackUrl: fallback
-                    )
-                    showToast("已加入下载队列：\(link.filename)")
-                    sidebarSelection = .tab(.downloads)
-                } catch {
-                    showError(error.localizedDescription)
-                }
-            case .video(let result):
-                currentOutcome = .video(result)
-                if let notice = result.notice, !notice.isEmpty {
-                    showToast(notice)
-                }
-            case .cloudShare, .githubRepo, .githubAccount:
-                currentOutcome = outcome
-            }
+            refreshHistory()
+            presentOutcome(outcome)
         } catch {
             resolveError = error.localizedDescription
         }
+    }
+
+    public func presentOutcome(_ outcome: UnifiedResolveOutcome) {
+        resultRevision += 1
+        switch outcome {
+        case .magnet(let url, _):
+            manualDownloadInitialUrl = url
+            showAddManualDownloadSheet = true
+        case .directHttp(let url, _, _):
+            manualDownloadInitialUrl = url
+            showAddManualDownloadSheet = true
+        case .githubDirectFile(let link, let fallback):
+            let file = ShareFile(fid: link.fid, fname: link.filename, fsize: link.size, isdir: false, fidToken: fallback)
+            pendingDownloadLinkPrompt = DownloadLinkPrompt(
+                platform: .github, session: ShareSession(platform: .github, shareId: link.fid),
+                file: file, link: link, headers: link.headers, altSources: [], fallbackUrl: fallback,
+                onStart: { [weak self] in
+                    guard let self else { return }
+                    Task {
+                        if await self.enqueueDownloadLink(platform: DownloadPlatform.github, link: link,
+                                                          headers: link.headers, fallbackUrl: fallback) {
+                            self.showToast("已加入下载队列：\(link.filename)")
+                            self.sidebarSelection = .tab(.downloads)
+                        }
+                    }
+                },
+                onCancelCleanup: {}
+            )
+        case .video(let result):
+            currentOutcome = .video(result)
+            if let notice = result.notice, !notice.isEmpty {
+                showToast(notice)
+            }
+        case .cloudShare, .githubRepo, .githubAccount:
+            currentOutcome = outcome
+        }
+    }
+
+    public func enqueueMedia(_ media: VideoMedia, name: String? = nil) async throws {
+        try await downloadManager.enqueue(
+            url: media.url, fileName: name ?? media.fileName, headers: media.headers,
+            platform: DownloadPlatform.video, expectedSize: media.size, mergeAudioUrl: media.audioUrl,
+            mergeAudioHeaders: media.audioHeaders, motionUrl: media.motionUrl
+        )
     }
 
     public func clearResolveResult() {
@@ -581,9 +658,14 @@ public final class AppModel: ObservableObject {
     }
 
     public func cleanupAllEligibleTempItems() async {
-        _ = try? await tempCoordinator.reconcileOnStartup(cleaner: resolveService)
-        refreshTempItems()
-        showToast("已检查并清理可回收的云端临时转存目录")
+        do {
+            try await tempCoordinator.reconcileOnStartup(cleaner: resolveService)
+            refreshTempItems()
+            let remaining = tempItems.filter { $0.cleanupState == .failedRetryable || $0.cleanupState == .needsReview }.count
+            showToast(remaining == 0 ? "已检查可清理的云端临时文件" : "仍有 \(remaining) 个临时项需要重试或人工核查")
+        } catch {
+            showError(error.localizedDescription, title: "检查临时转存失败")
+        }
     }
 
     // MARK: - Bookmarks
@@ -605,6 +687,7 @@ public final class AppModel: ObservableObject {
 
     // MARK: - Enqueue Helpers
 
+    @discardableResult
     public func enqueueDownloadLink(
         platform: String,
         link: DownloadLink,
@@ -612,7 +695,7 @@ public final class AppModel: ObservableObject {
         altSources: [DownloadSource] = [],
         fallbackUrl: String = "",
         relativeFileName: String? = nil
-    ) async {
+    ) async -> Bool {
         do {
             _ = try await downloadManager.enqueue(
                 url: link.downloadUrl,
@@ -623,12 +706,15 @@ public final class AppModel: ObservableObject {
                 fallbackUrl: fallbackUrl,
                 altSources: altSources,
                 cleanupId: link.cleanupDirFid ?? "",
-                tempTransferId: link.tempTransferId
+                tempTransferId: link.tempTransferId,
+                baiduPlan: link.baiduPlan
             )
             refreshTasks()
             refreshTempItems()
+            return true
         } catch {
             showError(error.localizedDescription)
+            return false
         }
     }
 

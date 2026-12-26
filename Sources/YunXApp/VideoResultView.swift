@@ -79,6 +79,13 @@ public struct VideoResultView: View {
 
             Spacer()
 
+            if let entry = ResolveHistoryRecord.make(link: result.originalUrl, title: result.title) {
+                let saved = model.bookmarkedResources.contains(entry.id)
+                Button { model.bookmarkHistory(entry) } label: {
+                    Label(saved ? "已收藏" : "收藏", systemImage: saved ? "bookmark.fill" : "bookmark")
+                }
+                .disabled(saved)
+            }
             if result.isImageNote {
                 Toggle(isOn: $isMultiSelect) {
                     Label("多选", systemImage: "checklist")
@@ -397,21 +404,20 @@ public struct VideoResultView: View {
         guard !items.isEmpty else { return }
         let useFolder = items.count > 1 && model.settings.batchDownloadFolderEnabled
         let folder = useFolder ? MediaNaming.folderName(for: result) : ""
+        var queued = 0
         for media in items {
             let finalName = folder.isEmpty ? media.fileName : "\(folder)/\(media.fileName)"
-            _ = try? await model.downloadManager.enqueue(
-                url: media.url,
-                fileName: finalName,
-                headers: media.headers,
-                platform: DownloadPlatform.video,
-                expectedSize: media.size,
-                mergeAudioUrl: media.audioUrl,
-                mergeAudioHeaders: media.audioHeaders,
-                motionUrl: media.motionUrl
-            )
+            do {
+                try await model.enqueueMedia(media, name: finalName)
+                queued += 1
+            } catch {
+                model.showError(error.localizedDescription, title: "已添加 \(queued) 项，其余媒体未加入队列")
+                break
+            }
         }
         model.refreshTasks()
-        model.showToast("已批量添加 \(items.count) 个媒体到下载队列")
+        guard queued > 0 else { return }
+        model.showToast("已批量添加 \(queued) 个媒体到下载队列")
         model.sidebarSelection = .tab(.downloads)
     }
 

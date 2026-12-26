@@ -7,11 +7,12 @@ import YunXCore
 @main
 public struct YunXMacApp: App {
     @StateObject private var model = AppModel()
+    @AppStorage("quick_resolve_menu") private var quickResolveMenu = true
 
     public init() {}
 
     public var body: some Scene {
-        WindowGroup("云析 YunX") {
+        Window("云析 YunX", id: "main") {
             MainSidebarView(model: model)
                 .frame(minWidth: 1020, minHeight: 680)
                 .preferredColorScheme(preferredScheme)
@@ -59,6 +60,8 @@ public struct YunXMacApp: App {
                     .keyboardShortcut("3", modifiers: .command)
                 Button("收藏夹") { model.sidebarSelection = .tab(.bookmarks) }
                     .keyboardShortcut("4", modifiers: .command)
+                Button("解析历史") { model.sidebarSelection = .tab(.history) }
+                    .keyboardShortcut("5", modifiers: .command)
             }
 
             CommandMenu("下载控制") {
@@ -78,6 +81,12 @@ public struct YunXMacApp: App {
                 }
             }
         }
+
+        MenuBarExtra("云析快捷解析", systemImage: "icloud.and.arrow.down", isInserted: $quickResolveMenu) {
+            QuickResolveView(model: model)
+                .preferredColorScheme(preferredScheme)
+        }
+        .menuBarExtraStyle(.window)
 
         Settings {
             SettingsView(model: model)

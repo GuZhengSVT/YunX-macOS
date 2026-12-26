@@ -11,7 +11,7 @@ public struct ResolveView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if let outcome = model.currentOutcome {
-                resultContent(for: outcome)
+                resultContent(for: outcome).id(model.resultRevision)
             } else {
                 landingView
             }
@@ -23,17 +23,22 @@ public struct ResolveView: View {
         .onChange(of: model.resolveInputFocusTrigger) { _, _ in
             isLinkFocused = true
         }
-        .sheet(isPresented: $model.showAddManualDownloadSheet) {
-            AddManualDownloadSheet(model: model, initialUrl: model.manualDownloadInitialUrl)
-        }
     }
 
     private var landingView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("全能解析与下载")
-                        .font(.largeTitle.weight(.bold))
+                    HStack {
+                        Text("全能解析与下载")
+                            .font(.largeTitle.weight(.bold))
+                        Spacer()
+                        Button {
+                            model.sidebarSelection = .tab(.history)
+                        } label: {
+                            Label("解析历史", systemImage: "clock.arrow.circlepath")
+                        }
+                    }
                     Text("支持 10 家网盘分享与口令、7 家视频与图集（含实况图 / B 站 DASH）、GitHub 仓库与发行版、HTTP(S)/HLS 及磁力链接")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)

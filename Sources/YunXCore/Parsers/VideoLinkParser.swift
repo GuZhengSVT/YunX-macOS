@@ -1,5 +1,5 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ 0a651c4 (VideoLinkParser.kt)
+// Upstream reference: CYQawa/YunX @ efed58f (VideoLinkParser.kt)
 
 import Foundation
 
@@ -39,7 +39,7 @@ public enum VideoLinkParser {
         // 哔哩哔哩
         Rule(platform: .bilibili, kind: "short", regex: RegexHelp.compile(#"b23\.tv/[A-Za-z\d]+"#, caseInsensitive: true)),
         Rule(platform: .bilibili, kind: "short", regex: RegexHelp.compile(#"bili2233\.cn/[A-Za-z\d]+"#, caseInsensitive: true)),
-        Rule(platform: .bilibili, kind: "video", regex: RegexHelp.compile(#"bilibili\.com/video/(BV[0-9a-zA-Z]{10}|av\d+)"#, caseInsensitive: true)),
+        Rule(platform: .bilibili, kind: "video", regex: RegexHelp.compile(#"bilibili\.com/(?:[a-z]{2}(?:-[a-z]{2,4})?/)?video/(BV[0-9a-zA-Z]{10}|av\d+)"#, caseInsensitive: true)),
         // Pixiv
         Rule(platform: .pixiv, kind: "artwork", regex: RegexHelp.compile(#"pixiv\.net/(?:[a-z]{2}/)?artworks/(\d+)"#, caseInsensitive: true)),
         Rule(platform: .pixiv, kind: "artwork", regex: RegexHelp.compile(#"pixiv\.net/member_illust\.php\?[^\s]*illust_id=(\d+)"#, caseInsensitive: true))

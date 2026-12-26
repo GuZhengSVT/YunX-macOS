@@ -144,6 +144,41 @@ public final class SettingsStore: @unchecked Sendable {
         set { defaults.set(newValue, forKey: "cloud_thumbnails") }
     }
 
+    public var downloadNotificationsEnabled: Bool {
+        get { defaults.bool(forKey: "download_notifications") }
+        set { defaults.set(newValue, forKey: "download_notifications") }
+    }
+
+    public var vivoMotionPair: Bool {
+        get { defaults.bool(forKey: "vivo_motion_pair") }
+        set { defaults.set(newValue, forKey: "vivo_motion_pair") }
+    }
+
+    public var baiduP2P: BaiduP2PSettings {
+        get {
+            var value = BaiduP2PSettings()
+            value.enabled = defaults.string(forKey: "baidu_download_mode") == "p2p"
+            value.workers = defaults.object(forKey: "baidu_p2p_workers") as? Int ?? value.workers
+            value.slowSeconds = defaults.object(forKey: "baidu_p2p_slow_seconds") as? Int ?? value.slowSeconds
+            value.slowKiBps = defaults.object(forKey: "baidu_p2p_slow_kbps") as? Int ?? value.slowKiBps
+            value.minimumRemainingKiB = defaults.object(forKey: "baidu_p2p_min_remain_kb") as? Int ?? value.minimumRemainingKiB
+            return value.clamped()
+        }
+        set {
+            let value = newValue.clamped()
+            defaults.set(value.enabled ? "p2p" : "cdn", forKey: "baidu_download_mode")
+            defaults.set(value.workers, forKey: "baidu_p2p_workers")
+            defaults.set(value.slowSeconds, forKey: "baidu_p2p_slow_seconds")
+            defaults.set(value.slowKiBps, forKey: "baidu_p2p_slow_kbps")
+            defaults.set(value.minimumRemainingKiB, forKey: "baidu_p2p_min_remain_kb")
+        }
+    }
+
+    public var resolveHistoryEnabled: Bool {
+        get { defaults.object(forKey: "resolve_history_enabled") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "resolve_history_enabled") }
+    }
+
     public var clipboardSuggestEnabled: Bool {
         get { defaults.object(forKey: "clipboard_suggest_enabled") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "clipboard_suggest_enabled") }

@@ -5,7 +5,7 @@ import Foundation
 /// YunX 核心 SQLite 数据库（任务队列、远端临时转存追踪、书签、账号元数据）
 public final class YunXDatabase: Sendable {
     public let db: SQLiteDatabase
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public init(path: String) throws {
         self.db = try SQLiteDatabase(path: path)
@@ -126,12 +126,57 @@ public final class YunXDatabase: Sendable {
                     );
                 """)
 
-                try db.setUserVersion(Self.currentSchemaVersion)
+                try db.setUserVersion(1)
+            }
+        }
+        if version < 2 {
+            try db.inTransaction {
+                try db.execute("""
+                    ALTER TABLE download_task ADD COLUMN companion_path TEXT NOT NULL DEFAULT '';
+                    CREATE TABLE IF NOT EXISTS resolve_history (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        source TEXT NOT NULL,
+                        platform TEXT NOT NULL,
+                        link TEXT NOT NULL,
+                        pwd TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        author TEXT NOT NULL DEFAULT '',
+                        detail TEXT NOT NULL DEFAULT '',
+                        last_resolved_at INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_history_time ON resolve_history(last_resolved_at DESC, id DESC);
+                    CREATE INDEX IF NOT EXISTS idx_task_status ON download_task(status);
+                    CREATE TABLE IF NOT EXISTS baidu_p2p (
+                        task_id INTEGER PRIMARY KEY REFERENCES download_task(id) ON DELETE CASCADE,
+                        plan BLOB NOT NULL
+                    );
+                """)
+                try db.setUserVersion(2)
             }
         }
     }
 
     // MARK: - Download Tasks
+
+    public func insertTask(_ task: DownloadTaskRecord, baiduPlan: BaiduP2PPlan?) throws -> Int64 {
+        guard let baiduPlan, task.platform == DownloadPlatform.baidu else { return try insertTask(task) }
+        return try db.inTransaction {
+            let id = try insertTask(task)
+            try db.execute("INSERT INTO baidu_p2p(task_id, plan) VALUES (?, ?);",
+                           params: [.int(id), .blob(try JSONEncoder().encode(baiduPlan))])
+            return id
+        }
+    }
+
+    public func baiduPlan(for id: Int64) throws -> BaiduP2PPlan? {
+        let row = try db.query("SELECT plan FROM baidu_p2p WHERE task_id = ?;", params: [.int(id)]).first
+        guard case .blob(let data) = row?.values["plan"] else { return nil }
+        return try JSONDecoder().decode(BaiduP2PPlan.self, from: data)
+    }
+
+    public func clearBaiduPlan(for id: Int64) throws {
+        try db.execute("DELETE FROM baidu_p2p WHERE task_id = ?;", params: [.int(id)])
+    }
 
     @discardableResult
     public func insertTask(_ task: DownloadTaskRecord) throws -> Int64 {
@@ -141,8 +186,8 @@ public final class YunXDatabase: Sendable {
                 url, fallback_url, file_name, total_size, downloaded_size, status,
                 error_msg, save_path, request_headers_json, chunk_count, planned_total_size,
                 cleanup_id, platform, engine_task_id, alt_sources_json, merge_audio_url,
-                merge_audio_headers_json, motion_url, audio_only, avg_speed, create_time, temp_transfer_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                merge_audio_headers_json, motion_url, audio_only, avg_speed, create_time, temp_transfer_id, companion_path
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             params: [
                 .text(task.url),
@@ -166,7 +211,8 @@ public final class YunXDatabase: Sendable {
                 .int(task.audioOnly ? 1 : 0),
                 .int(task.avgSpeed),
                 .int(task.createTime),
-                task.tempTransferId.map { .int($0) } ?? .null
+                task.tempTransferId.map { .int($0) } ?? .null,
+                .text(task.companionPath)
             ]
         )
     }
@@ -180,7 +226,7 @@ public final class YunXDatabase: Sendable {
                 chunk_count = ?, planned_total_size = ?, cleanup_id = ?, platform = ?,
                 engine_task_id = ?, alt_sources_json = ?, merge_audio_url = ?,
                 merge_audio_headers_json = ?, motion_url = ?, audio_only = ?,
-                avg_speed = ?, temp_transfer_id = ?
+                avg_speed = ?, temp_transfer_id = ?, companion_path = ?
             WHERE id = ?;
             """,
             params: [
@@ -205,6 +251,7 @@ public final class YunXDatabase: Sendable {
                 .int(task.audioOnly ? 1 : 0),
                 .int(task.avgSpeed),
                 task.tempTransferId.map { .int($0) } ?? .null,
+                .text(task.companionPath),
                 .int(task.id)
             ]
         )
@@ -216,6 +263,36 @@ public final class YunXDatabase: Sendable {
 
     public func fetchAllTasks() throws -> [DownloadTaskRecord] {
         try db.query("SELECT * FROM download_task ORDER BY create_time DESC, id DESC;").map(mapTask)
+    }
+
+    public func fetchTaskSummaries() throws -> [DownloadTaskSummary] {
+        try db.query("""
+            SELECT id, file_name, total_size, downloaded_size, status, error_msg, save_path, platform,
+                   audio_only, avg_speed, create_time, companion_path
+            FROM download_task ORDER BY create_time DESC, id DESC;
+            """).map { row in
+                DownloadTaskSummary(
+                    id: row.int64("id"), fileName: row.string("file_name"), totalSize: row.int64("total_size"),
+                    downloadedSize: row.int64("downloaded_size"), status: DownloadStatus(rawValue: row.int("status")) ?? .paused,
+                    errorMsg: row.string("error_msg"), savePath: row.string("save_path"), platform: row.string("platform"),
+                    audioOnly: row.bool("audio_only"), avgSpeed: row.int64("avg_speed"), createTime: row.int64("create_time"),
+                    companionPath: row.string("companion_path")
+                )
+            }
+    }
+
+    /// 计数与占位在同一事务中，批量入队时只让有空位的任务启动。
+    public func claimDownloadSlot(id: Int64, limit: Int) throws -> Bool {
+        try db.inTransaction {
+            let active = Int64(DownloadStatus.downloading.rawValue)
+            let count = try db.query("SELECT COUNT(*) AS n FROM download_task WHERE status = ? AND id != ?;",
+                                     params: [.int(active), .int(id)]).first?.int("n") ?? 0
+            guard count < limit else { return false }
+            try db.execute("""
+                UPDATE download_task SET status = ?, error_msg = '' WHERE id = ? AND status IN (?, ?);
+                """, params: [.int(active), .int(id), .int(Int64(DownloadStatus.pending.rawValue)), .int(active)])
+            return true
+        }
     }
 
     public func fetchSyncableEngineTasks() throws -> [DownloadTaskRecord] {
@@ -255,8 +332,9 @@ public final class YunXDatabase: Sendable {
     }
 
     public func updateTaskStatus(id: Int64, status: DownloadStatus, errorMsg: String = "") throws {
+        let condition = status == .paused ? " AND status IN (0, 1)" : ""
         try db.execute(
-            "UPDATE download_task SET status = ?, error_msg = ? WHERE id = ?;",
+            "UPDATE download_task SET status = ?, error_msg = ? WHERE id = ?\(condition);",
             params: [.int(Int64(status.rawValue)), .text(errorMsg), .int(id)]
         )
     }
@@ -299,7 +377,8 @@ public final class YunXDatabase: Sendable {
             audioOnly: row.bool("audio_only"),
             avgSpeed: row.int64("avg_speed"),
             createTime: row.int64("create_time"),
-            tempTransferId: row.optionalInt64("temp_transfer_id")
+            tempTransferId: row.optionalInt64("temp_transfer_id"),
+            companionPath: row.string("companion_path")
         )
     }
 

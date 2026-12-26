@@ -61,7 +61,7 @@ public final class UnifiedResolveService: RemoteTempCleaner, @unchecked Sendable
         self.quarkAdapter = QuarkAdapter(httpClient: httpClient, accountStore: accountStore, tempCoordinator: tempCoordinator)
         self.ucAdapter = UCAdapter(httpClient: httpClient, accountStore: accountStore)
         self.xunleiAdapter = XunleiAdapter(httpClient: httpClient, accountStore: accountStore, tempCoordinator: tempCoordinator)
-        self.baiduAdapter = BaiduAdapter(httpClient: httpClient, accountStore: accountStore, tempCoordinator: tempCoordinator)
+        self.baiduAdapter = BaiduAdapter(httpClient: httpClient, accountStore: accountStore, tempCoordinator: tempCoordinator, settings: settings)
         self.c139Adapter = C139Adapter(httpClient: httpClient, accountStore: accountStore)
         self.pan123Adapter = Pan123Adapter(httpClient: httpClient, accountStore: accountStore)
         self.pan115Adapter = Pan115Adapter(httpClient: httpClient, accountStore: accountStore, tempCoordinator: tempCoordinator)
@@ -126,6 +126,15 @@ public final class UnifiedResolveService: RemoteTempCleaner, @unchecked Sendable
 
     // MARK: - Unified Resolution Routing
 
+    private func recordHistory(_ entry: @autoclosure () -> ResolveHistoryRecord?) {
+        guard settings.resolveHistoryEnabled, !Task.isCancelled, let entry = entry() else { return }
+        do {
+            try accountStore.database.recordHistory(entry)
+        } catch {
+            DiagnosticLog.shared.warn(.operation, "保存解析历史失败")
+        }
+    }
+
     public func resolve(input rawInput: String, passcode rawPasscode: String = "") async throws -> UnifiedResolveOutcome {
         let input = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let passcode = rawPasscode.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -150,6 +159,7 @@ public final class UnifiedResolveService: RemoteTempCleaner, @unchecked Sendable
             if settings.mediaNamingDetailed {
                 result = MediaNaming.detailed(result: result)
             }
+            recordHistory(.video(result, fallback: expanded))
             return .video(result)
         }
 
@@ -159,6 +169,7 @@ public final class UnifiedResolveService: RemoteTempCleaner, @unchecked Sendable
         }
 
         // 4. 网盘标准链接或口令解析
+        var effectiveLink = input
         var parsedShare = ShareLinkParser.parse(input)
         var inferredPasscode = passcode
 
@@ -166,21 +177,20 @@ public final class UnifiedResolveService: RemoteTempCleaner, @unchecked Sendable
             if let c139Cmd = C139KoulingParser.parse(input) {
                 let acct = try? accountStore.activeCloudAccount(for: .c139)
                 let resolved = try await c139Adapter.resolveKouling(c139Cmd, account: acct)
-                parsedShare = ShareLinkParser.parse(resolved.shareUrl)
+                effectiveLink = resolved.shareUrl
                 if inferredPasscode.isEmpty && !resolved.password.isEmpty {
                     inferredPasscode = resolved.password
                 }
             } else if XunleiKoulingDetector.looksLikeKouling(input) {
-                let shareUrl = try await xunleiAdapter.resolveKouling(input)
-                parsedShare = ShareLinkParser.parse(shareUrl)
+                effectiveLink = try await xunleiAdapter.resolveKouling(input)
             } else if StarSeaDetector.looksLikeCommand(input) || Self.looksLikeStarSeaKouling(input) {
-                let shareUrl = try await StarSeaResolver.resolveToShareLink(
+                effectiveLink = try await StarSeaResolver.resolveToShareLink(
                     command: input,
                     passcode: passcode.isEmpty ? nil : passcode,
                     httpClient: httpClient
                 )
-                parsedShare = ShareLinkParser.parse(shareUrl)
             }
+            parsedShare = ShareLinkParser.parse(effectiveLink)
         }
 
         if let parsed = parsedShare, let cloudPlatform = parsed.platform.cloudPlatform {
@@ -200,6 +210,11 @@ public final class UnifiedResolveService: RemoteTempCleaner, @unchecked Sendable
                 account: account
             )
             let files = try await adapter.listShareFiles(session: session, dirId: "", account: account)
+            recordHistory(.make(
+                link: effectiveLink, pwd: inferredPasscode,
+                title: session.title.isEmpty && files.count == 1 ? files[0].fname : session.title,
+                detail: files.isEmpty ? "分享链接" : "\(files.count) 项文件"
+            ))
             return .cloudShare(session: session, files: files, isGuest: session.isGuest)
         }
 
@@ -396,11 +411,14 @@ public final class UnifiedResolveService: RemoteTempCleaner, @unchecked Sendable
                 dirId = "github:root"
             }
             let files = try await githubAdapter.listFiles(session: session, dirId: dirId)
+            let suffix = subPath.map { "/\($0)" } ?? ""
+            recordHistory(.make(link: "https://github.com/\(session.shareId)\(suffix)", title: session.title, detail: "仓库"))
             return .githubRepo(session: session, context: context, files: files)
 
         case .account(let owner):
             let session = try await githubAdapter.openAccount(owner: owner)
             let repos = try await githubAdapter.listFiles(session: session, dirId: "github:account_root")
+            recordHistory(.make(link: "https://github.com/\(owner)", title: session.title, detail: "账号"))
             return .githubAccount(session: session, repos: repos)
 
         case .directFile(let url, let fileName):
@@ -413,6 +431,7 @@ public final class UnifiedResolveService: RemoteTempCleaner, @unchecked Sendable
                 fidToken: url
             )
             let pair = githubAdapter.downloadLink(for: file, useMirror: true)
+            recordHistory(.make(link: url, title: fileName, detail: "文件"))
             return .githubDirectFile(link: pair.primary, fallbackUrl: pair.fallbackUrl)
         }
     }

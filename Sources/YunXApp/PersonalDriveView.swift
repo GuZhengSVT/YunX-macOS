@@ -649,7 +649,7 @@ public struct PersonalDriveBrowserView: View {
             let refreshed = try await model.resolveService.refreshAccountIfNeeded(acc, adapter: adapter)
             let link = try await adapter.getPersonalDownloadLink(file: file, account: refreshed)
             let headers = adapter.downloadHeaders(link: link, account: refreshed)
-            await model.enqueueDownloadLink(platform: platform.downloadPlatform, link: link, headers: headers)
+            guard await model.enqueueDownloadLink(platform: platform.downloadPlatform, link: link, headers: headers) else { return }
             model.showToast("已开始下载：\(link.filename)")
         } catch {
             model.showError(error.localizedDescription)
@@ -697,12 +697,12 @@ public struct PersonalDriveBrowserView: View {
                     let link = try await adapter.getPersonalDownloadLink(file: item.file, account: refreshed)
                     let headers = adapter.downloadHeaders(link: link, account: refreshed)
                     let relName = model.settings.batchDownloadFolderEnabled ? item.relativePath : item.file.fname
-                    await model.enqueueDownloadLink(
+                    guard await model.enqueueDownloadLink(
                         platform: platform.downloadPlatform,
                         link: link,
                         headers: headers,
                         relativeFileName: relName
-                    )
+                    ) else { return }
                 }
                 model.showToast("已加入 \(collected.count) 个文件到下载队列")
                 model.sidebarSelection = .tab(.downloads)

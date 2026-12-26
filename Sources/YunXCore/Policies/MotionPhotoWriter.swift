@@ -180,3 +180,66 @@ public enum MotionPhotoWriter {
         return size.int64Value
     }
 }
+
+// Upstream reference: CYQawa/YunX @ efed58f (MotionPhotoWriter.kt, V2403A)
+extension MotionPhotoWriter {
+    /// 面向 iQOO Neo9S Pro+ 的双文件导出。配对 ID 同时写入两份元数据和相册索引。
+    public static func writeVivoPair(stillURL: URL, motionURL: URL, imageOutput: URL, videoOutput: URL) throws {
+        let prepared = ensureJpegStill(stillURL, workingDir: imageOutput.deletingLastPathComponent())
+        defer { if prepared.isTemporary, let temp = prepared.url { try? FileManager.default.removeItem(at: temp) } }
+        guard let jpeg = prepared.url, (fileSize(motionURL) ?? 0) > 0 else {
+            throw YunXError.invalidArgument("实况图的图片或视频无效")
+        }
+        let stamp = String(Int64(Date().timeIntervalSince1970 * 1000)).suffix(13)
+        let id = String(stamp) + HashAndCipher.randomHexLower(byteCount: 8).prefix(15)
+        let model = "iQOO Neo9S Pro+"
+        func int32(_ n: Int) -> Data { withUnsafeBytes(of: UInt32(n).bigEndian) { Data($0) } }
+        func tail(_ json: [String: Any]) throws -> Data {
+            var values = json
+            values["version"] = 2104
+            values["com.android.camera.takenmodel"] = model
+            values["com.android.camera.livephoto"] = id
+            let bytes = try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys])
+            var data = Data("vivo".utf8)
+            data.append(bytes)
+            data.append(int32(bytes.count))
+            data.append(Data("cameralbum!".utf8))
+            data.append(int32(47))
+            data.append(Data(id.utf8))
+            data.append(contentsOf: [0xff, 0xff, 0xff, 0xff, 0x1b, 0x2a, 0x39, 0x48, 0x57, 0x66, 0x75, 0x84, 0x93, 0xa2, 0xb3])
+            return data
+        }
+        let imageTail = try tail([
+            "com.android.camera.joint.fullview.orientation": 0,
+            "com.android.camera.fisheye": -1,
+            "com.android.camera.watermarkVersion": NSNull(),
+            "com.android.camera.camerafacing": "FACING_BACK",
+            "com.android.camera.joint.fullview": false
+        ])
+        let payload = try tail([
+            "com.android.camera.camerafacing": "0", "com.android.camera.imageTime": 0,
+            "com.android.camera.moduleid": "motion_deblur", "com.android.camera.faceInfo": [String: String]()
+        ])
+        let videoBox = int32(payload.count + 24) + Data("uuidvivoMediaExtInfo".utf8) + payload
+        func copy(_ source: URL, to output: URL, appending data: Data) throws {
+            try FileManager.default.copyItem(at: source, to: output)
+            do {
+                let handle = try FileHandle(forWritingTo: output)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+                try handle.synchronize()
+            } catch {
+                try? FileManager.default.removeItem(at: output)
+                throw error
+            }
+        }
+        try copy(jpeg, to: imageOutput, appending: imageTail)
+        do {
+            try copy(motionURL, to: videoOutput, appending: videoBox)
+        } catch {
+            try? FileManager.default.removeItem(at: imageOutput)
+            throw error
+        }
+    }
+}

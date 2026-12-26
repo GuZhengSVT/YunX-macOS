@@ -27,6 +27,9 @@ public enum StarSeaResolver {
             "Accept": "application/json"
         ]
         let resp = try await httpClient.postJson(apiURL, headers: headers, jsonObject: body)
+        if (500...599).contains(resp.statusCode) {
+            throw YunXError.network("口令解析服务暂时不可用，请稍后重试")
+        }
         guard let obj = try? resp.jsonObject() else {
             throw YunXError.server(code: "HTTP \(resp.statusCode)", message: "口令解析响应异常")
         }

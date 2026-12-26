@@ -406,13 +406,13 @@ public struct ShareBrowserView: View {
                 fallbackUrl: resolved.fallbackUrl,
                 onStart: {
                     Task {
-                        await model.enqueueDownloadLink(
+                        guard await model.enqueueDownloadLink(
                             platform: session.platform.downloadPlatform,
                             link: resolved.link,
                             headers: resolved.headers,
                             altSources: resolved.altSources,
                             fallbackUrl: resolved.fallbackUrl
-                        )
+                        ) else { return }
                         model.showToast("已加入下载队列：\(resolved.link.filename)")
                         model.sidebarSelection = .tab(.downloads)
                     }
@@ -473,14 +473,14 @@ public struct ShareBrowserView: View {
                     model.recursiveProgressText = "正在获取下载链接 (\(queued + 1)/\(items.count))…"
                     let resolved = try await model.resolveService.resolveCloudDownload(session: session, file: item.file)
                     let relName = model.settings.batchDownloadFolderEnabled ? item.relativePath : item.file.fname
-                    await model.enqueueDownloadLink(
+                    guard await model.enqueueDownloadLink(
                         platform: session.platform.downloadPlatform,
                         link: resolved.link,
                         headers: resolved.headers,
                         altSources: resolved.altSources,
                         fallbackUrl: resolved.fallbackUrl,
                         relativeFileName: relName
-                    )
+                    ) else { return }
                     queued += 1
                 }
                 model.showToast("已批量添加 \(queued) 个文件到下载队列")

@@ -161,6 +161,7 @@ public final class HTTPClient: @unchecked Sendable {
     ) async throws -> HTTPResponse {
         let session = allowRedirects ? (useDownloadSession ? downloadSession : apiSession) : noRedirectSession
         let start = Date()
+        let activeTask = LockedBox<URLSessionTask?>(nil)
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -206,11 +207,13 @@ public final class HTTPClient: @unchecked Sendable {
                         finalURL: reqURL
                     ))
                 }
+                activeTask.set(task)
                 onTaskCreated?(task)
                 task.resume()
+                if Task.isCancelled { task.cancel() }
             }
         } onCancel: {
-            // URLSessionTask 取消由调用方通过 onTaskCreated 注册集合执行；dataTask 内部也响应 Swift 取消
+            activeTask.get()?.cancel()
         }
     }
 

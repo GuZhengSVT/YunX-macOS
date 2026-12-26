@@ -170,7 +170,7 @@ public struct DownloadLinkSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("直链地址")
+                Text(prompt.link.baiduPlan == nil ? "直链地址" : "优先使用 P2P 下载，预览和复制使用以下 CDN 直链")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack {

@@ -587,7 +587,6 @@ public final class ChunkDownloader: @unchecked Sendable {
             if let expected = expectedDigests[part.lastPathComponent], expected != actualHex {
                 throw YunXError.server(code: "CHECKSUM", message: "分片校验失败: \(part.lastPathComponent)")
             }
-            try? FileManager.default.removeItem(at: part)
             onProgress(totalWritten)
         }
         try outHandle.synchronize()

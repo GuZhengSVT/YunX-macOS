@@ -1,5 +1,5 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ 0a651c4 (DownloadManager.kt)
+// Upstream reference: CYQawa/YunX @ efed58f (DownloadManager.kt)
 
 import Foundation
 import YunXCore
@@ -139,6 +139,7 @@ public final class DownloadManager: @unchecked Sendable {
         audioOnly: Bool = false,
         cleanupId: String = "",
         tempTransferId: Int64? = nil,
+        baiduPlan: BaiduP2PPlan? = nil,
         startImmediately: Bool = true
     ) async throws -> Int64 {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -155,6 +156,9 @@ public final class DownloadManager: @unchecked Sendable {
             initialName = tail.isEmpty ? "download_\(Int64(Date().timeIntervalSince1970 * 1000))" : tail
         }
         let normalizedName = isMagnet ? initialName : DownloadFileNames.normalize(initialName)
+        guard isMagnet || DownloadPathPolicy.sanitize(normalizedName) != nil else {
+            throw YunXError.invalidArgument("下载路径包含无效的目录名")
+        }
 
         var record = DownloadTaskRecord(
             url: trimmedURL,
@@ -179,7 +183,7 @@ public final class DownloadManager: @unchecked Sendable {
             record.errorMsg = "磁力引擎不可用（未检测到 YunXGopeedHelper）"
         }
 
-        let id = try database.insertTask(record)
+        let id = try database.insertTask(record, baiduPlan: baiduPlan)
         if expectedSize > 0 {
             state.withLock { $0.knownTaskSizes[id] = expectedSize }
         }
@@ -205,34 +209,31 @@ public final class DownloadManager: @unchecked Sendable {
     }
 
     public func pause(taskId: Int64) async {
-        chunkDownloader.cancelCalls(taskId: taskId)
         let job = state.withLock { $0.activeJobs[taskId] }
         job?.cancel()
+        chunkDownloader.cancelCalls(taskId: taskId)
         if let job { _ = await job.value }
 
         if let task = try? database.fetchTask(id: taskId) {
+            guard task.status != .completed && task.status != .failed else { return }
             if !task.engineTaskId.isEmpty, let bridge = magnetBridge {
                 try? await bridge.pauseTask(engineTaskId: task.engineTaskId)
             }
-            if task.status != .completed && task.status != .failed {
-                try? database.updateTaskStatus(id: taskId, status: .paused, errorMsg: "")
-                if task.engineTaskId.isEmpty {
-                    let diskBytes = computeDiskResumedBytes(taskId: taskId)
-                    if diskBytes > task.downloadedSize {
-                        try? database.updateTaskProgress(id: taskId, downloaded: diskBytes, total: task.totalSize)
-                    }
-                }
-                if let tempCoordinator {
-                    try? tempCoordinator.markTaskUsage(taskId: taskId, usage: .pausedOrRetryable)
+            try? database.updateTaskStatus(id: taskId, status: .paused)
+            if task.engineTaskId.isEmpty {
+                let diskBytes = computeDiskResumedBytes(taskId: taskId)
+                if diskBytes > task.downloadedSize {
+                    try? database.updateTaskProgress(id: taskId, downloaded: diskBytes, total: task.totalSize)
                 }
             }
+            try? tempCoordinator?.markTaskUsage(taskId: taskId, usage: .pausedOrRetryable)
         }
         clearLiveStats(taskId: taskId)
         notifyChanged()
     }
 
     public func resume(taskId: Int64) {
-        if let task = try? database.fetchTask(id: taskId), task.status != .completed {
+        if let task = try? database.fetchTask(id: taskId), task.status == .paused || task.status == .failed {
             try? database.updateTaskStatus(id: taskId, status: .pending, errorMsg: "")
             if let tempCoordinator {
                 try? tempCoordinator.markTaskUsage(taskId: taskId, usage: .activeDownload)
@@ -243,14 +244,14 @@ public final class DownloadManager: @unchecked Sendable {
     }
 
     public func pauseAll() async {
-        guard let tasks = try? database.fetchAllTasks() else { return }
+        guard let tasks = try? database.fetchTaskSummaries() else { return }
         for t in tasks where t.status == .downloading || t.status == .pending {
             await pause(taskId: t.id)
         }
     }
 
     public func resumeAll() {
-        guard let tasks = try? database.fetchAllTasks() else { return }
+        guard let tasks = try? database.fetchTaskSummaries() else { return }
         for t in tasks.reversed() where t.status == .paused || t.status == .failed {
             resume(taskId: t.id)
         }
@@ -269,6 +270,9 @@ public final class DownloadManager: @unchecked Sendable {
             }
             if deleteLocalFile && !task.savePath.isEmpty {
                 DownloadSaver.deleteSavedItem(atPath: task.savePath)
+                if !task.companionPath.isEmpty {
+                    DownloadSaver.deleteSavedItem(atPath: task.companionPath)
+                }
             }
         }
         try? FileManager.default.removeItem(at: chunkDir(taskId: taskId))
@@ -290,7 +294,8 @@ public final class DownloadManager: @unchecked Sendable {
     }
 
     public func redownload(taskId: Int64) async -> Bool {
-        guard var task = try? database.fetchTask(id: taskId) else { return false }
+        guard var task = try? database.fetchTask(id: taskId),
+              task.status != .pending, task.status != .downloading else { return false }
         if !MagnetLink.isMagnet(task.url) && !task.url.lowercased().contains(".m3u") {
             let probe = await chunkDownloader.getTotalSize(urlString: task.url, headers: task.parsedHeaders)
             if probe == nil {
@@ -302,6 +307,7 @@ public final class DownloadManager: @unchecked Sendable {
         task.downloadedSize = 0
         task.errorMsg = ""
         task.savePath = ""
+        task.companionPath = ""
         task.chunkCount = 0
         task.plannedTotalSize = 0
         try? database.updateTask(task)
@@ -335,11 +341,16 @@ public final class DownloadManager: @unchecked Sendable {
             if Task.isCancelled { return }
             do {
                 try await awaitConcurrencySlot(excluding: taskId)
-                try await runBuiltInTask(taskId: taskId)
+                try await runBuiltInTask(taskId: taskId, retry: attempt)
                 return
             } catch is CancellationError {
                 return
+            } catch let failure as SavedFileError {
+                // 文件已落盘，禁止再自动重下。尽可能给出已保存的位置。
+                try? database.updateTaskStatus(id: taskId, status: .failed, errorMsg: "文件已保存，记录完成状态失败。请检查 \(failure.path)")
+                return
             } catch {
+                if Task.isCancelled { return }
                 attempt += 1
                 if attempt > maxRetries {
                     try? database.updateTaskStatus(id: taskId, status: .failed, errorMsg: error.localizedDescription)
@@ -358,19 +369,15 @@ public final class DownloadManager: @unchecked Sendable {
     private func awaitConcurrencySlot(excluding taskId: Int64) async throws {
         while true {
             try Task.checkCancellation()
-            let maxConcurrent = settings.maxConcurrentDownloads
-            let tasks = (try? database.fetchAllTasks()) ?? []
-            let activeCount = tasks.filter { $0.id != taskId && $0.status == .downloading }.count
-            if activeCount < maxConcurrent {
+            if try database.claimDownloadSlot(id: taskId, limit: settings.maxConcurrentDownloads) {
                 return
             }
             try await Task.sleep(nanoseconds: 300_000_000)
         }
     }
 
-    private func runBuiltInTask(taskId: Int64) async throws {
-        guard var task = try database.fetchTask(id: taskId) else { return }
-        try database.updateTaskStatus(id: taskId, status: .downloading, errorMsg: "")
+    private func runBuiltInTask(taskId: Int64, retry: Int) async throws {
+        guard var task = try database.fetchTask(id: taskId), task.status == .downloading else { return }
         if let tempCoordinator {
             try? tempCoordinator.markTaskUsage(taskId: taskId, usage: .activeDownload)
         }
@@ -378,6 +385,27 @@ public final class DownloadManager: @unchecked Sendable {
 
         let startWall = Date().timeIntervalSinceReferenceDate
         let headers = task.parsedHeaders
+
+        if task.platform == DownloadPlatform.baidu, let plan = try database.baiduPlan(for: taskId) {
+            let downloader = BaiduPeerDownloader(
+                plan: plan, settings: settings.baiduP2P, cookie: headers["Cookie"] ?? "",
+                client: httpClient, budget: inflightBudget, limiter: speedLimiter
+            )
+            let files = try await downloader.download(
+                directory: chunkDir(taskId: taskId), workers: settings.downloadThreads(for: task.platform),
+                cdnOnly: retry > 0
+            ) { [weak self] done, bps, count in
+                guard let self else { return }
+                let eta = bps > 0 ? Int64(min(1e18, Double(plan.fileSize - done) / Double(bps) * 1000)) : -1
+                self.updateLiveStats(taskId: taskId, stats: DownloadStats(speedBps: bps, remainMillis: eta, chunkCount: count))
+                self.throttledPersistProgress(taskId: taskId, downloaded: done, total: plan.fileSize)
+                self.notifyChanged()
+            }
+            task.chunkCount = files.count
+            task.plannedTotalSize = plan.fileSize
+            try finishMergingParts(task: &task, parts: files, expectedDigests: [:], expectedTotal: plan.fileSize, startWall: startWall)
+            return
+        }
 
         if task.audioOnly {
             try await runAudioOnlyTask(task: &task, headers: headers, startWall: startWall)
@@ -756,19 +784,9 @@ public final class DownloadManager: @unchecked Sendable {
             if expectedTotal > 0 && written != expectedTotal {
                 throw YunXError.server(code: "SIZE_MISMATCH", message: "合并大小不匹配: 期望 \(expectedTotal)，实际 \(written)")
             }
-            try dest.commit()
-            try? FileManager.default.removeItem(at: chunkDir(taskId: taskId))
-
-            let elapsed = max(0.05, Date().timeIntervalSinceReferenceDate - startWall)
+            let savedURL = try dest.commit()
             task.fileName = correctedName
-            task.totalSize = written
-            task.downloadedSize = written
-            task.status = .completed
-            task.savePath = dest.finalURL.path
-            task.avgSpeed = Int64(Double(written) / elapsed)
-            task.errorMsg = ""
-            try database.updateTask(task)
-            notifyTaskCompleted(task: task)
+            try completeSavedTask(&task, url: savedURL, bytes: written, startWall: startWall)
         } catch {
             dest.abort()
             throw error
@@ -819,15 +837,8 @@ public final class DownloadManager: @unchecked Sendable {
                 self?.throttledPersistProgress(taskId: taskId, downloaded: doneSeg, total: totalSeg)
                 self?.notifyChanged()
             }
-            try dest.commit()
-            let elapsed = max(0.05, Date().timeIntervalSinceReferenceDate - startWall)
-            task.totalSize = written
-            task.downloadedSize = written
-            task.status = .completed
-            task.savePath = dest.finalURL.path
-            task.avgSpeed = Int64(Double(written) / elapsed)
-            try database.updateTask(task)
-            notifyTaskCompleted(task: task)
+            let savedURL = try dest.commit()
+            try completeSavedTask(&task, url: savedURL, bytes: written, startWall: startWall)
         } catch {
             dest.abort()
             throw error
@@ -856,16 +867,9 @@ public final class DownloadManager: @unchecked Sendable {
                 self?.notifyChanged()
             }
             guard ok else { throw YunXError.server(code: "DASH", message: "音视频合轨失败") }
-            try dest.commit()
-            let written = chunkDownloader.fileSize(dest.finalURL)
-            let elapsed = max(0.05, Date().timeIntervalSinceReferenceDate - startWall)
-            task.totalSize = written
-            task.downloadedSize = written
-            task.status = .completed
-            task.savePath = dest.finalURL.path
-            task.avgSpeed = Int64(Double(written) / elapsed)
-            try database.updateTask(task)
-            notifyTaskCompleted(task: task)
+            let savedURL = try dest.commit()
+            let written = chunkDownloader.fileSize(savedURL)
+            try completeSavedTask(&task, url: savedURL, bytes: written, startWall: startWall)
         } catch {
             dest.abort()
             throw error
@@ -888,21 +892,29 @@ public final class DownloadManager: @unchecked Sendable {
         let remuxed = (try? await DashMuxer.remuxToMp4(inputURL: rawMotionTemp, outputURL: mp4MotionTemp)) ?? false
         let finalMotion = remuxed ? mp4MotionTemp : rawMotionTemp
 
+        try Task.checkCancellation()
+        task.fileName = (task.fileName as NSString).deletingPathExtension + ".jpg"
         let dest = try DownloadSaver.prepareDestination(baseDir: settings.downloadDirectoryURL, relativeFileName: task.fileName)
-        guard MotionPhotoWriter.write(stillURL: stillTemp, motionURL: finalMotion, outputURL: dest.stagingURL) else {
-            dest.abort()
-            throw YunXError.server(code: "MOTION", message: "动态照片合成失败")
+        defer { dest.abort() }
+        let savedURL: URL
+        var written: Int64 = 0
+        if settings.vivoMotionPair {
+            let video = dest.stagingURL.deletingPathExtension().appendingPathExtension("mp4")
+            defer { try? FileManager.default.removeItem(at: video) }
+            try MotionPhotoWriter.writeVivoPair(stillURL: stillTemp, motionURL: finalMotion,
+                                                imageOutput: dest.stagingURL, videoOutput: video)
+            let pair = try dest.commitPair(video: video)
+            savedURL = pair.image
+            task.companionPath = pair.video.path
+            written = chunkDownloader.fileSize(pair.video)
+        } else {
+            guard MotionPhotoWriter.write(stillURL: stillTemp, motionURL: finalMotion, outputURL: dest.stagingURL) else {
+                throw YunXError.server(code: "MOTION", message: "动态照片合成失败")
+            }
+            savedURL = try dest.commit()
         }
-        try dest.commit()
-        let written = chunkDownloader.fileSize(dest.finalURL)
-        let elapsed = max(0.05, Date().timeIntervalSinceReferenceDate - startWall)
-        task.totalSize = written
-        task.downloadedSize = written
-        task.status = .completed
-        task.savePath = dest.finalURL.path
-        task.avgSpeed = Int64(Double(written) / elapsed)
-        try database.updateTask(task)
-        notifyTaskCompleted(task: task)
+        written += chunkDownloader.fileSize(savedURL)
+        try completeSavedTask(&task, url: savedURL, bytes: written, startWall: startWall)
     }
 
     private func runAudioOnlyTask(task: inout DownloadTaskRecord, headers: [String: String], startWall: TimeInterval) async throws {
@@ -933,16 +945,9 @@ public final class DownloadManager: @unchecked Sendable {
                 }
                 guard ok else { throw YunXError.server(code: "AUDIO", message: "未找到可提取的音频轨道") }
             }
-            try dest.commit()
-            let written = chunkDownloader.fileSize(dest.finalURL)
-            let elapsed = max(0.05, Date().timeIntervalSinceReferenceDate - startWall)
-            task.totalSize = written
-            task.downloadedSize = written
-            task.status = .completed
-            task.savePath = dest.finalURL.path
-            task.avgSpeed = Int64(Double(written) / elapsed)
-            try database.updateTask(task)
-            notifyTaskCompleted(task: task)
+            let savedURL = try dest.commit()
+            let written = chunkDownloader.fileSize(savedURL)
+            try completeSavedTask(&task, url: savedURL, bytes: written, startWall: startWall)
         } catch {
             dest.abort()
             throw error
@@ -1026,7 +1031,9 @@ public final class DownloadManager: @unchecked Sendable {
                     finished.status = .completed
                     finished.downloadedSize = st.downloaded > 0 ? st.downloaded : st.total
                     finished.totalSize = st.total > 0 ? st.total : finished.downloadedSize
-                    if let detail, !detail.name.isEmpty {
+                    if let detail, !detail.name.isEmpty, DownloadPathPolicy.sanitize(detail.name) != nil,
+                       DownloadPathPolicy.isContained(base: settings.downloadDirectoryURL,
+                            candidate: settings.downloadDirectoryURL.appendingPathComponent(detail.name)) {
                         finished.fileName = detail.name
                         finished.savePath = settings.downloadDirectoryURL.appendingPathComponent(detail.name).path
                     }
@@ -1105,7 +1112,24 @@ public final class DownloadManager: @unchecked Sendable {
         }
     }
 
-    private func notifyTaskCompleted(task: DownloadTaskRecord) {
+    private struct SavedFileError: Error { let path: String }
+
+    // commit 成功后同步写回终态。中途没有可被暂停打断的异步操作。
+    private func completeSavedTask(_ task: inout DownloadTaskRecord, url: URL, bytes: Int64, startWall: TimeInterval) throws {
+        let elapsed = max(0.05, Date().timeIntervalSinceReferenceDate - startWall)
+        task.totalSize = bytes
+        task.downloadedSize = bytes
+        task.status = .completed
+        task.savePath = url.path
+        task.avgSpeed = Int64(Double(bytes) / elapsed)
+        task.errorMsg = ""
+        do {
+            try database.updateTask(task)
+        } catch {
+            throw SavedFileError(path: url.path)
+        }
+        try? FileManager.default.removeItem(at: chunkDir(taskId: task.id))
+        if task.platform == DownloadPlatform.baidu { try? database.clearBaiduPlan(for: task.id) }
         if let tempCoordinator {
             try? tempCoordinator.markTaskUsage(taskId: task.id, usage: .completed)
             if let itemId = task.tempTransferId, let cleaner = tempCleaner {

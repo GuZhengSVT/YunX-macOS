@@ -20,15 +20,20 @@ public final class XiaohongshuAdapter: VideoPlatformAdapter, @unchecked Sendable
         guard !clean.isEmpty, let url = URL(string: "https://www.xiaohongshu.com/explore") else {
             return nil
         }
-        let resp = try await httpClient.get(url, headers: exploreHeaders(cookie: clean))
+        let resp = try await httpClient.get(url, headers: exploreHeaders(cookie: clean), timeout: 15)
         let finalStr = resp.finalURL.absoluteString.lowercased()
         if isLoginWall(finalStr) || isLoginWall(resp.header("Location").lowercased()) {
             return nil
         }
-        if (200...299).contains(resp.statusCode) {
-            return ""
-        }
-        return nil
+        // 游客也能拿到 web_session 与 HTTP 200 的探索页。必须由站点明确确认登录。
+        guard resp.isSuccessful,
+              let state = try? extractInitialState(html: resp.text),
+              let user = state["user"] as? [String: Any],
+              let loggedIn = user["loggedIn"],
+              CFGetTypeID(loggedIn as CFTypeRef) == CFBooleanGetTypeID(),
+              loggedIn as? Bool == true else { return nil }
+        let info = user["userInfo"] as? [String: Any]
+        return VideoHttpHelper.optString(info, "nickname")
     }
 
     public func parse(link: DetectedVideoLink, cookie: String) async throws -> VideoParseResult {

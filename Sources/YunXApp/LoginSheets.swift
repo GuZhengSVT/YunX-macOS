@@ -1,7 +1,6 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
 
 import SwiftUI
-import WebKit
 import YunXCore
 import YunXPlatforms
 
@@ -11,10 +10,7 @@ public struct CloudLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: Int = 0 // 0=自动/网页或密码, 1=手动Cookie/Token
-    @State private var webViewRef: WKWebView?
-    @State private var guestBaselineCookie: String?
-    @State private var guestSnapshotTaken = false
-    @State private var autoPollTask: Task<Void, Never>?
+    @StateObject private var webSession = WebLoginSession()
     @State private var statusText: String = ""
     @State private var isValidating = false
 
@@ -40,12 +36,7 @@ public struct CloudLoginSheet: View {
             }
         }
         .padding(20)
-        .frame(width: webLoginConfig(for: target) != nil && mode == 0 ? 780 : 480,
-               height: webLoginConfig(for: target) != nil && mode == 0 ? 600 : nil)
-        .onDisappear {
-            autoPollTask?.cancel()
-            autoPollTask = nil
-        }
+        .loginSheetSizing(isWebLogin: webLoginSite != nil && mode == 0, compactWidth: 480)
     }
 
     // MARK: - GitHub PAT
@@ -108,13 +99,14 @@ public struct CloudLoginSheet: View {
             Text("登录 \(plat.displayName)")
                 .font(.headline)
             Spacer()
-            if webLoginConfig(for: target) != nil {
+            if webLoginSite != nil {
                 Picker("", selection: $mode) {
                     Text("网页 / 快捷登录").tag(0)
                     Text("手动导入凭据").tag(1)
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 240)
+                .disabled(isValidating || webSession.isValidating)
             }
             Button("取消") { dismiss() }
         }
@@ -137,113 +129,36 @@ public struct CloudLoginSheet: View {
             case .lanzou:
                 lanzouForm
             case .quark, .uc, .baidu, .c139, .pan115:
-                webLoginPane(for: plat)
-            }
-        }
-    }
-
-    private func webLoginConfig(for target: CloudLoginTarget) -> (url: URL, domain: String)? {
-        guard case .cloud(let p) = target else { return nil }
-        switch p {
-        case .quark: return (URL(string: "https://pan.quark.cn")!, "quark.cn")
-        case .uc: return (URL(string: "https://drive.uc.cn")!, "uc.cn")
-        case .baidu: return (URL(string: "https://pan.baidu.com")!, "baidu.com")
-        case .c139: return (URL(string: "https://yun.139.com")!, "139.com")
-        case .pan115: return (URL(string: "https://115.com")!, "115.com")
-        default: return nil
-        }
-    }
-
-    @ViewBuilder
-    private func webLoginPane(for plat: CloudPlatform) -> some View {
-        if let cfg = webLoginConfig(for: .cloud(plat)) {
-            VStack(spacing: 10) {
-                LoginWebView(
-                    url: cfg.url,
-                    userAgent: PlatformHelpers.chromeDesktopUA,
-                    onWebViewCreated: { wv in webViewRef = wv },
-                    onPageFinished: { _ in
-                        startAutoCookieDetector(domain: cfg.domain) { cookieHeader in
-                            let creds = CloudAccountCredentials(cookie: cookieHeader)
-                            return try await saveValidatedCloud(plat: plat, creds: creds)
-                        }
+                if let site = webLoginSite {
+                    WebLoginPane(site: site, session: webSession, buttonTitle: "提取当前 Cookie 并保存") { cookie in
+                        try await saveValidatedCloud(plat: plat, creds: CloudAccountCredentials(cookie: cookie))
                     }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                HStack {
-                    if !statusText.isEmpty {
-                        Text(statusText).font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text("完成网页登录后将自动检测 Cookie；也可手动点击右侧保存按钮")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("提取当前 Cookie 并保存") {
-                        Task { await extractWebViewCookieNow(domain: cfg.domain, plat: plat) }
-                    }
-                    .buttonStyle(.borderedProminent)
                 }
             }
         }
     }
 
-    private func startAutoCookieDetector(domain: String, onCandidate: @escaping (String) async throws -> Bool) {
-        guard autoPollTask == nil else { return }
-        autoPollTask = Task {
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            guard let wv = webViewRef else { return }
-            if !guestSnapshotTaken {
-                guestBaselineCookie = await LoginWebView.readCookieHeader(from: wv, domainSuffix: domain)
-                guestSnapshotTaken = true
-            }
-            var lastTried = ""
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard let wv = webViewRef else { break }
-                let cookie = await LoginWebView.readCookieHeader(from: wv, domainSuffix: domain)
-                if !cookie.isEmpty && cookie != (guestBaselineCookie ?? "") && cookie != lastTried {
-                    lastTried = cookie
-                    if (try? await onCandidate(cookie)) == true {
-                        break
-                    }
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                }
-            }
-        }
+    private var webLoginSite: WebLoginSite? {
+        guard case .cloud(let platform) = target else { return nil }
+        return WebLoginSite.cloud(platform)
     }
 
-    private func extractWebViewCookieNow(domain: String, plat: CloudPlatform) async {
-        guard let wv = webViewRef else { return }
-        let cookie = await LoginWebView.readCookieHeader(from: wv, domainSuffix: domain)
-        guard !cookie.isEmpty else {
-            statusText = "尚未检测到 Cookie，请确认已在网页内完成登录"
-            return
+    private func saveValidatedCloud(plat: CloudPlatform, creds: CloudAccountCredentials) async throws {
+        guard let adapter = model.resolveService.cloudAdapter(for: plat) else {
+            throw YunXError.unsupported("此平台暂不支持登录")
         }
-        isValidating = true
-        defer { isValidating = false }
-        do {
-            let ok = try await saveValidatedCloud(plat: plat, creds: CloudAccountCredentials(cookie: cookie))
-            if !ok { statusText = "Cookie 尚未达到有效登录态，请稍候重试" }
-        } catch {
-            statusText = error.localizedDescription
-        }
-    }
-
-    @discardableResult
-    private func saveValidatedCloud(plat: CloudPlatform, creds: CloudAccountCredentials) async throws -> Bool {
-        guard let adapter = model.resolveService.cloudAdapter(for: plat) else { return false }
         let nick = try await adapter.validateCredentials(creds)
+        try Task.checkCancellation()
         _ = try model.accountStore.saveCloudAccount(platform: plat, credentials: creds, nickname: nick)
         model.refreshAccounts()
         model.showToast("已登录 \(plat.displayName)（\(nick)）")
         dismiss()
-        return true
     }
 
     private func manualCloudCredentialsForm(for plat: CloudPlatform) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(plat == .c139 ? "请输入 139 网盘 Cookie 或 Authorization 头：" : "请输入有效 Cookie / AccessToken：")
+            Text(plat == .baidu ? "请粘贴 pan.baidu.com 的 Cookie，需含 BDUSS 和 STOKEN。" :
+                    plat == .c139 ? "请输入 139 网盘 Cookie 或 Authorization 头：" : "请输入有效 Cookie / AccessToken：")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             TextEditor(text: $manualTokenText)
@@ -276,7 +191,7 @@ public struct CloudLoginSheet: View {
                             creds = CloudAccountCredentials(cookie: clean)
                         }
                         do {
-                            _ = try await saveValidatedCloud(plat: plat, creds: creds)
+                            try await saveValidatedCloud(plat: plat, creds: creds)
                         } catch {
                             statusText = error.localizedDescription
                         }
@@ -330,7 +245,7 @@ public struct CloudLoginSheet: View {
                                     username: step.nickname,
                                     userId: step.userId
                                 )
-                                _ = try await saveValidatedCloud(plat: .xunlei, creds: creds)
+                                try await saveValidatedCloud(plat: .xunlei, creds: creds)
                             }
                         } catch { statusText = error.localizedDescription }
                     }
@@ -373,7 +288,7 @@ public struct CloudLoginSheet: View {
                             } else {
                                 creds = try await model.resolveService.guangYaAdapter.signInWithPassword(username: accountText, password: passwordText)
                             }
-                            _ = try await saveValidatedCloud(plat: .guangya, creds: creds)
+                            try await saveValidatedCloud(plat: .guangya, creds: creds)
                         } catch { statusText = error.localizedDescription }
                     }
                 }
@@ -394,7 +309,7 @@ public struct CloudLoginSheet: View {
                     Task {
                         do {
                             let creds = try await model.resolveService.pan123Adapter.passwordLogin(account: accountText, password: passwordText)
-                            _ = try await saveValidatedCloud(plat: .pan123, creds: creds)
+                            try await saveValidatedCloud(plat: .pan123, creds: creds)
                         } catch { statusText = error.localizedDescription }
                     }
                 }
@@ -415,7 +330,7 @@ public struct CloudLoginSheet: View {
                     Task {
                         do {
                             let creds = try await model.resolveService.ilanzouAdapter.login(account: accountText, password: passwordText)
-                            _ = try await saveValidatedCloud(plat: .ilanzou, creds: creds)
+                            try await saveValidatedCloud(plat: .ilanzou, creds: creds)
                         } catch { statusText = error.localizedDescription }
                     }
                 }
@@ -436,7 +351,7 @@ public struct CloudLoginSheet: View {
                     Task {
                         do {
                             let creds = try await model.resolveService.lanzouAdapter.login(account: accountText, password: passwordText)
-                            _ = try await saveValidatedCloud(plat: .lanzou, creds: creds)
+                            try await saveValidatedCloud(plat: .lanzou, creds: creds)
                         } catch { statusText = error.localizedDescription }
                     }
                 }
@@ -451,10 +366,7 @@ public struct VideoLoginSheet: View {
     public let platform: VideoPlatform
     @Environment(\.dismiss) private var dismiss
 
-    @State private var webViewRef: WKWebView?
-    @State private var guestBaseline: String?
-    @State private var baselineCaptured = false
-    @State private var pollTask: Task<Void, Never>?
+    @StateObject private var webSession = WebLoginSession()
     @State private var pastedCookie: String = ""
     @State private var statusText: String = ""
     @State private var isValidating = false
@@ -471,47 +383,21 @@ public struct VideoLoginSheet: View {
                     Button(showManualFallback ? "返回网页登录" : "手动粘贴 Cookie") {
                         showManualFallback.toggle()
                     }
+                    .disabled(isValidating || webSession.isValidating)
                 }
                 Button("取消") { dismiss() }
             }
 
             if platform.manualCookieOnly || showManualFallback {
                 manualCookiePane
-            } else if let loginURL = platform.loginURL {
-                VStack(spacing: 10) {
-                    LoginWebView(
-                        url: loginURL,
-                        userAgent: PlatformHelpers.chromeDesktopUA,
-                        viewportWidth: platform.loginViewportWidth,
-                        onWebViewCreated: { webViewRef = $0 },
-                        onPageFinished: { _ in startAutoDetect() }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    HStack {
-                        Text(statusText.isEmpty ? "登录后将自动校验登录态；也可点击保存" : statusText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("保存登录状态") {
-                            Task {
-                                guard let wv = webViewRef else { return }
-                                let cookie = await LoginWebView.readCookieHeader(from: wv, domainSuffix: platform.cookieDomain)
-                                await validateAndSave(rawCookie: cookie)
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
+            } else if let site = WebLoginSite.video(platform) {
+                WebLoginPane(site: site, session: webSession, buttonTitle: "保存登录状态") { cookie in
+                    try await saveVideoCookie(cookie)
                 }
             }
         }
         .padding(20)
-        .frame(width: (platform.manualCookieOnly || showManualFallback) ? 500 : 780,
-               height: (platform.manualCookieOnly || showManualFallback) ? nil : 600)
-        .onDisappear {
-            pollTask?.cancel()
-            pollTask = nil
-        }
+        .loginSheetSizing(isWebLogin: !platform.manualCookieOnly && !showManualFallback, compactWidth: 500)
     }
 
     private var manualCookiePane: some View {
@@ -540,7 +426,15 @@ public struct VideoLoginSheet: View {
             HStack {
                 Spacer()
                 Button(isValidating ? "校验中…" : "验证并保存") {
-                    Task { await validateAndSave(rawCookie: pastedCookie) }
+                    Task {
+                        isValidating = true
+                        defer { isValidating = false }
+                        do {
+                            try await saveVideoCookie(VideoHttpHelper.normalizePastedCookie(pastedCookie))
+                        } catch {
+                            statusText = LogRedactor.line(error.localizedDescription)
+                        }
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(isValidating || pastedCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -548,50 +442,19 @@ public struct VideoLoginSheet: View {
         }
     }
 
-    private func startAutoDetect() {
-        guard pollTask == nil else { return }
-        pollTask = Task {
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            guard let wv = webViewRef else { return }
-            if !baselineCaptured {
-                guestBaseline = await LoginWebView.readCookieHeader(from: wv, domainSuffix: platform.cookieDomain)
-                baselineCaptured = true
+    private func saveVideoCookie(_ cookie: String) async throws {
+        guard !cookie.isEmpty else { throw YunXError.invalidArgument("Cookie 不能为空") }
+        guard let adapter = model.resolveService.videoAdapter(for: platform),
+              let nickname = try await adapter.validateCookie(cookie) else {
+            if platform == .xhs {
+                throw YunXError.loginRequired("小红书尚未确认登录，请在网页中完成登录后重试")
             }
-            var lastTried = ""
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard let wv = webViewRef else { break }
-                let cookie = await LoginWebView.readCookieHeader(from: wv, domainSuffix: platform.cookieDomain)
-                if !cookie.isEmpty && cookie != (guestBaseline ?? "") && cookie != lastTried {
-                    lastTried = cookie
-                    if await validateAndSave(rawCookie: cookie, silentFailure: true) {
-                        break
-                    }
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                }
-            }
+            throw YunXError.authExpired("Cookie 无效或未登录成功，请检查后重试")
         }
-    }
-
-    @discardableResult
-    private func validateAndSave(rawCookie: String, silentFailure: Bool = false) async -> Bool {
-        let normalized = VideoHttpHelper.normalizePastedCookie(rawCookie)
-        guard !normalized.isEmpty, let adapter = model.resolveService.videoAdapter(for: platform) else {
-            if !silentFailure { statusText = "Cookie 不能为空" }
-            return false
-        }
-        isValidating = true
-        defer { isValidating = false }
-        if let nickname = try? await adapter.validateCookie(normalized) {
-            _ = try? model.accountStore.saveVideoAccount(platform: platform, cookie: normalized, nickname: nickname)
-            model.refreshAccounts()
-            model.showToast("已保存 \(platform.displayName) 账号\(nickname.isEmpty ? "" : "（\(nickname)）")")
-            dismiss()
-            return true
-        }
-        if !silentFailure {
-            statusText = "Cookie 无效或未登录成功，请检查后重试"
-        }
-        return false
+        try Task.checkCancellation()
+        _ = try model.accountStore.saveVideoAccount(platform: platform, cookie: cookie, nickname: nickname)
+        model.refreshAccounts()
+        model.showToast("已保存 \(platform.displayName) 账号\(nickname.isEmpty ? "" : "（\(nickname)）")")
+        dismiss()
     }
 }

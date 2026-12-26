@@ -1,5 +1,5 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ 0a651c4 (DouyinParser.kt)
+// Upstream reference: CYQawa/YunX @ efed58f (DouyinParser.kt)
 
 import Foundation
 import YunXCore
@@ -89,7 +89,7 @@ public final class DouyinAdapter: VideoPlatformAdapter, @unchecked Sendable {
         let rawTs = PlatformHelpers.jsonInt64(payload["createTime"])
         let timestampSeconds = rawTs > 10_000_000_000 ? rawTs / 1000 : rawTs
         let video = VideoHttpHelper.optString(payload, "video")
-        let images = (payload["images"] as? [Any])?.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? []
+        let images = (payload["images"] as? [Any])?.map { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" } ?? []
         let motions = (payload["motions"] as? [Any])?.map { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" } ?? []
         let cover = VideoHttpHelper.optString(payload, "cover")
 
@@ -97,8 +97,8 @@ public final class DouyinAdapter: VideoPlatformAdapter, @unchecked Sendable {
         let base = VideoHttpHelper.fileBase(title: title.isEmpty ? desc : title, platform: platform, id: link.id)
 
         var medias: [VideoMedia] = []
-        if !images.isEmpty {
-            for (idx, img) in images.enumerated() {
+        if images.contains(where: { !$0.isEmpty }) {
+            for (idx, img) in images.enumerated() where !img.isEmpty {
                 let motion = idx < motions.count ? motions[idx] : ""
                 let ext = motion.isEmpty ? imageExtension(img) : "jpg"
                 let fileName = "\(base)_\(idx + 1).\(ext)"
@@ -185,9 +185,12 @@ public final class DouyinAdapter: VideoPlatformAdapter, @unchecked Sendable {
             var medias: [VideoMedia] = []
             for (idx, img) in images.enumerated() {
                 if let urlList = img["url_list"] as? [String], let first = urlList.first, !first.isEmpty {
-                    let ext = imageExtension(first)
+                    let video = img["video"] as? [String: Any]
+                    let motion = firstUrlFromNode((video?["play_addr"] ?? video?["playAddr"]) as? [String: Any]) ?? ""
+                    let ext = motion.isEmpty ? imageExtension(first) : "jpg"
                     medias.append(
-                        VideoMedia(kind: .image, url: first, fileName: "\(base)_\(idx + 1).\(ext)", headers: mediaHeaders)
+                        VideoMedia(kind: .image, url: first, fileName: "\(base)_\(idx + 1).\(ext)",
+                                   quality: motion.isEmpty ? "" : "动图", headers: mediaHeaders, motionUrl: motion)
                     )
                 }
             }
@@ -515,16 +518,37 @@ public final class DouyinAdapter: VideoPlatformAdapter, @unchecked Sendable {
           }
           return list.length ? { images: list, motions: mlist } : null;
         }
+        function domMotionUrl(img) {
+          var slide = img.closest && img.closest('[class*="dySwiperSlide"], [class*="swiper-slide"]');
+          if (!slide) return '';
+          var videos = slide.querySelectorAll('video'), fallback = '';
+          for (var i = 0; i < videos.length; i++) {
+            var v = videos[i], child = v.querySelector('source');
+            var src = v.currentSrc || v.src || v.getAttribute('src') ||
+                (child && (child.src || child.getAttribute('src'))) || '';
+            if (!/^https?:/i.test(src) || src.indexOf('douyinstatic.com') >= 0) continue;
+            if (src.indexOf('douyinvod.com') >= 0 && src.indexOf('/video/tos/') >= 0) return src;
+            if (!fallback) fallback = src;
+          }
+          return fallback;
+        }
         function domWorkImages() {
-          var result = [];
+          var result = [], motion = [];
           var all = document.querySelectorAll('img');
           for (var i = 0; i < all.length; i++) {
             var src = all[i].src || '';
             if (src.indexOf('douyinpic') < 0 || src.indexOf('WEBPC_RELATED') >= 0) continue;
             var isWork = src.indexOf('biz_tag=aweme_images') >= 0 || src.indexOf('tplv-dy-aweme-images') >= 0;
-            if (isWork && result.indexOf(src) < 0) result.push(src);
+            if (!isWork) continue;
+            var index = result.indexOf(src);
+            if (index < 0) {
+              result.push(src);
+              motion.push(domMotionUrl(all[i]));
+            } else if (!motion[index]) {
+              motion[index] = domMotionUrl(all[i]);
+            }
           }
-          return result;
+          return { images: result, motions: motion };
         }
         var hooked = hookDetail();
         var ssr = readSsrDetail();
@@ -536,7 +560,9 @@ public final class DouyinAdapter: VideoPlatformAdapter, @unchecked Sendable {
           images = picked.images;
           motions = picked.motions;
         } else {
-          images = domWorkImages();
+          var dom = domWorkImages();
+          images = dom.images;
+          motions = dom.motions;
         }
         var v = (hooked && hooked.video) || (ssr && ssr.video) || null;
         var video = '';

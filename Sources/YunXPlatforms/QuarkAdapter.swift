@@ -48,9 +48,14 @@ public final class QuarkAdapter: CloudDriveAdapter, @unchecked Sendable {
         let url = URL(string: "https://pan.quark.cn/account/info")!
         let resp = try await httpClient.get(url, headers: [
             "Cookie": cookie,
-            "User-Agent": Self.apiUserAgent
-        ])
-        guard resp.isSuccessful, let obj = try? resp.jsonObject(), PlatformHelpers.jsonBool(obj["success"]) else {
+            "User-Agent": Self.apiUserAgent,
+            "Referer": Self.referer
+        ], allowRedirects: false, timeout: 15)
+        guard resp.isSuccessful else {
+            throw YunXError.network("夸克网盘账号验证请求失败（HTTP \(resp.statusCode)），请稍后重试")
+        }
+        let obj = try resp.jsonObject()
+        guard PlatformHelpers.jsonBool(obj["success"]) else {
             throw YunXError.authExpired("夸克 Cookie 已失效，请重新登录")
         }
         let data = obj["data"] as? [String: Any]

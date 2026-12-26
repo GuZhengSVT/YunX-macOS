@@ -1,6 +1,9 @@
+import JavaScriptCore
 import CryptoKit
 import Foundation
+import WebKit
 import XCTest
+@testable import YunXApp
 @testable import YunXCore
 @testable import YunXEngine
 @testable import YunXPlatforms
@@ -121,6 +124,82 @@ final class PlatformMockTests: XCTestCase {
     }
 
     // MARK: - Cloud Platform Capabilities & Mock Flows
+
+    @MainActor
+    func testWebLoginRequiresServerValidationBeforeSaving() async throws {
+        let env = try makeEnv()
+        let online = LockedBox(false)
+        PlatformMockURLProtocol.setHandler { request in
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            switch request.url?.host {
+            case "pan.baidu.com":
+                XCTAssertTrue(cookie.contains("BDUSS=one") && cookie.contains("STOKEN=two"))
+                if !online.get() { return Self.jsonResponse([:], status: 503) }
+                return Self.jsonResponse(["errno": 0, "result": ["username": "test"]])
+            case "pan.quark.cn", "drive.uc.cn":
+                XCTAssertTrue(cookie.contains("__pus=one") && cookie.contains("__puus=two"))
+                return Self.jsonResponse(["success": online.get(), "data": ["nickname": "test"]])
+            case "webapi.115.com":
+                XCTAssertTrue(cookie.contains("UID=one") && cookie.contains("SEID=two"))
+                return Self.jsonResponse(["state": online.get(), "data": "test"])
+            case "personal-kd-njs.yun.139.com":
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "one")
+                return Self.jsonResponse(["code": online.get() ? "0000" : "04000005", "success": online.get()])
+            default:
+                XCTFail("登录校验请求地址不正确")
+                throw URLError(.badURL)
+            }
+        }
+        for platform in [CloudPlatform.baidu, .quark, .uc, .pan115, .c139] {
+            let site = try XCTUnwrap(WebLoginSite.cloud(platform))
+            let adapter = try XCTUnwrap(env.service.cloudAdapter(for: platform))
+            let session = WebLoginSession()
+            for (name, value) in zip(site.requiredKeys, ["one", "two"]) {
+                let cookie = try XCTUnwrap(HTTPCookie(properties: [
+                    .domain: site.domains[0], .path: "/", .name: name, .value: value
+                ]))
+                await session.dataStore.httpCookieStore.setCookie(cookie)
+            }
+            let save = { (header: String) async throws in
+                let credentials = CloudAccountCredentials(cookie: header)
+                let nickname = try await adapter.validateCredentials(credentials)
+                try env.accountStore.saveCloudAccount(platform: platform, credentials: credentials, nickname: nickname)
+            }
+            online.set(false)
+            await session.check(site, manual: true, save: save)
+            XCTAssertTrue(session.hasError)
+            XCTAssertFalse(session.saved)
+            if platform == .baidu { XCTAssertTrue(session.status.contains("503")) }
+            XCTAssertTrue(try env.accountStore.listCloudAccounts(for: platform).isEmpty)
+            online.set(true)
+            await session.check(site, manual: true, save: save)
+            XCTAssertTrue(session.saved, session.status)
+            XCTAssertEqual(try env.accountStore.listCloudAccounts(for: platform).count, 1)
+        }
+    }
+
+    func testXhsRejectsGuestAndLoginShellWithSuccessfulHTTPStatus() async throws {
+        let env = try makeEnv()
+        let adapter = try XCTUnwrap(env.service.videoAdapter(for: .xhs))
+        PlatformMockURLProtocol.setHandler { req in
+            switch req.value(forHTTPHeaderField: "Cookie") {
+            case "web_session=guest":
+                return Self.htmlResponse(#"<script>window.__INITIAL_STATE__={"user":{"loggedIn":false,"userInfo":{"userId":"visitor"}}}</script>"#)
+            case "web_session=number":
+                return Self.htmlResponse(#"<script>window.__INITIAL_STATE__={"user":{"loggedIn":1}}</script>"#)
+            case "web_session=member":
+                return Self.htmlResponse(#"<script>window.__INITIAL_STATE__={"user":{"loggedIn":true,"userInfo":{"nickname":"示例昵称"}}}</script>"#)
+            default:
+                return Self.htmlResponse("<html>请登录</html>")
+            }
+        }
+        for value in ["guest", "number", "unknown"] {
+            let result = try await adapter.validateCookie("web_session=\(value)")
+            XCTAssertNil(result)
+        }
+        let loggedIn = try await adapter.validateCookie("web_session=member")
+        XCTAssertEqual(loggedIn, "示例昵称")
+    }
 
     func testLanzouAndILanzouCapabilityRestrictionsAndWaf() async throws {
         let env = try makeEnv()
@@ -341,17 +420,56 @@ final class PlatformMockTests: XCTestCase {
                 if url.contains("clienttype=1") {
                     return Self.jsonResponse(["errno": -6])
                 }
-                return Self.jsonResponse([
-                    "errno": 0,
-                    "list": [[
-                        "fs_id": 889900,
-                        "server_filename": "report.docx",
-                        "path": "/report.docx",
-                        "size": 102400,
-                        "isdir": 0,
-                        "server_mtime": 1760000100
-                    ]]
-                ])
+                if url.hasSuffix("dir=%2FAPP") {
+                    return Self.jsonResponse([
+                        "errno": 0,
+                        "list": [[
+                            "fs_id": 991122,
+                            "server_filename": "demo.ipa",
+                            "path": "/APP/demo.ipa",
+                            "size": 4096,
+                            "isdir": 0,
+                            "server_mtime": 1760000300
+                        ]]
+                    ])
+                }
+                if url.hasSuffix("dir=%2F") {
+                    return Self.jsonResponse([
+                        "errno": 0,
+                        "list": [
+                            [
+                                "fs_id": 776655,
+                                "server_filename": "APP",
+                                "path": "/APP",
+                                "size": 0,
+                                "isdir": 1,
+                                "server_mtime": 1760000200
+                            ],
+                            [
+                                "fs_id": 889900,
+                                "server_filename": "report.docx",
+                                "path": "/report.docx",
+                                "size": 102400,
+                                "isdir": 0,
+                                "server_mtime": 1760000100
+                            ]
+                        ]
+                    ])
+                }
+                return Self.jsonResponse(["errno": -7])
+            }
+            if url.contains("pan.baidu.com/api/gettemplatevariable") {
+                return Self.jsonResponse(["errno": 0, "result": ["bdstoken": "mock_bdstoken"]])
+            }
+            if url.contains("yun.baidu.com/api/filemanager") && url.contains("opera=rename") {
+                let body = String(data: Self.requestBodyData(req), encoding: .utf8) ?? ""
+                XCTAssertTrue(body.removingPercentEncoding?.contains("/APP") == true)
+                return Self.jsonResponse(["errno": 0])
+            }
+            if url.contains("pan.baidu.com/share/set") {
+                let body = String(data: Self.requestBodyData(req), encoding: .utf8) ?? ""
+                XCTAssertTrue(body.removingPercentEncoding?.contains("[776655]") == true)
+                return Self.jsonResponse(["errno": 0, "shorturl": "https://pan.baidu.com/s/1folder", "shareid": "123"])
             }
             if url.contains("yun.baidu.com/api/quota") {
                 return Self.jsonResponse(["errno": 0, "used": 1024, "total": 20480])
@@ -360,8 +478,22 @@ final class PlatformMockTests: XCTestCase {
         }
 
         let files = try await env.service.baiduAdapter.listPersonalFiles(dirId: "/", account: acct)
-        XCTAssertEqual(files.count, 1)
-        XCTAssertEqual(files[0].fname, "report.docx")
+        XCTAssertEqual(files.count, 2)
+        let folder = try XCTUnwrap(files.first(where: \.isdir))
+        XCTAssertEqual(folder.fname, "APP")
+        XCTAssertEqual(folder.fid, "/APP")
+        XCTAssertEqual(folder.fidToken, "776655")
+
+        let children = try await env.service.baiduAdapter.listPersonalFiles(dirId: folder.fid, account: acct)
+        XCTAssertEqual(children.map(\.fname), ["demo.ipa"])
+        XCTAssertEqual(children.first?.fid, "991122")
+
+        try await env.service.baiduAdapter.rename(file: folder, newName: "Apps", account: acct)
+        let share = try await env.service.baiduAdapter.createShare(
+            request: CloudShareCreateRequest(files: [folder], title: "APP", passcode: "1234", expiredType: ShareExpire.sevenDays),
+            account: acct
+        )
+        XCTAssertEqual(share.shareUrl, "https://pan.baidu.com/s/1folder")
 
         let quota = try await env.service.baiduAdapter.getQuota(account: acct)
         XCTAssertEqual(quota.used, 1024)
@@ -845,6 +977,10 @@ final class PlatformMockTests: XCTestCase {
             XCTAssertEqual(ssSess.platform, .uc)
             XCTAssertEqual(ssFiles.first?.fname, "hello.zip")
         } else { XCTFail("StarSea 口令路由失败") }
+        let history = try env.db.fetchHistory()
+        XCTAssertEqual(history.count, 2)
+        XCTAssertTrue(history.contains { $0.link == "https://drive.uc.cn/s/uc_from_starsea" && $0.detail == "1 项文件" })
+        XCTAssertTrue(history.contains { $0.title == "foo/bar" && $0.source == .github })
 
         // UpdateChecker 正式版与预发布开关
         let checker = UpdateChecker(httpClient: env.httpClient, settings: env.settings)
@@ -856,5 +992,246 @@ final class PlatformMockTests: XCTestCase {
         env.settings.acceptPrereleaseUpdate = true
         let beta = try await checker.checkForUpdates(currentVersion: "1.0.0")
         XCTAssertEqual(beta?.version, "1.2.0-beta.1")
+    }
+}
+
+extension PlatformMockTests {
+    func testHistoryRoutingMirrorAndServiceFailures() async throws {
+        let env = try makeEnv()
+        let video = "https://www.douyin.com/note/7300000000000000001"
+        _ = try await env.service.resolve(input: "作品 \(video)", passcode: "ignored")
+        let first = try XCTUnwrap(env.db.fetchHistory().first)
+        XCTAssertEqual(first.author, "摄影师A @12345678")
+        XCTAssertEqual(first.detail, "2 张图片")
+        XCTAssertEqual(first.link, video)
+        XCTAssertTrue(first.pwd.isEmpty)
+        _ = try await env.service.resolve(input: video + "?source=other")
+        _ = try await env.service.resolve(input: "https://example.com/demo.zip")
+        _ = try await env.service.resolve(input: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+        XCTAssertEqual(try env.db.fetchHistory().count, 1)
+        let raw = "https://raw.githubusercontent.com/test/project/main/File.txt"
+        env.settings.githubMirrorPrefix = " https://mirror.example.org "
+        guard case .githubDirectFile(let link, let fallback) = try await env.service.resolve(input: raw) else {
+            return XCTFail("GitHub 文件路由失败")
+        }
+        XCTAssertEqual(link.downloadUrl, "https://mirror.example.org/" + raw)
+        XCTAssertEqual(fallback, raw)
+        let file = ShareFile(fid: "github:asset:" + raw, fname: "File.txt", isdir: false, fidToken: raw)
+        let batch = try await env.service.resolveCloudDownload(session: ShareSession(platform: .github, shareId: "test/project"), file: file)
+        XCTAssertEqual(batch.link.downloadUrl, link.downloadUrl)
+        XCTAssertEqual(batch.fallbackUrl, raw)
+        let records = try env.db.fetchHistory()
+        XCTAssertTrue(records.contains { $0.link == raw && $0.title == "File.txt" })
+        env.settings.resolveHistoryEnabled = false
+        _ = try await env.service.resolve(input: raw + "2")
+        XCTAssertEqual(try env.db.fetchHistory(), records)
+        env.settings.resolveHistoryEnabled = true
+        PlatformMockURLProtocol.setHandler { _ in Self.htmlResponse("unavailable", status: 502) }
+        for input in ["/~abcd1234~:/", "迅雷口令测试"] {
+            do {
+                _ = try await env.service.resolve(input: input)
+                XCTFail("服务端错误应提示重试")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("暂时不可用"))
+            }
+        }
+        XCTAssertEqual(try env.db.fetchHistory(), records)
+        try env.db.db.execute("DROP TABLE resolve_history;")
+        _ = try await env.service.resolve(input: raw)
+    }
+
+    func testDouyinDOMMotionStaysInSlide() async throws {
+        let env = try makeEnv()
+        let adapter = DouyinAdapter(httpClient: env.httpClient) { url, _, _, _, script, _ in
+            let js = try XCTUnwrap(JSContext())
+            js.evaluateScript("""
+                const window = {};
+                function movie(url) {
+                    return { currentSrc: '', src: '', getAttribute: () => '', querySelector: () => ({src: url}) };
+                }
+                function picture(id, clips) {
+                    return { src: 'https://test.douyinpic.com/' + id + '?biz_tag=aweme_images',
+                        closest: () => clips == null ? null : ({ querySelectorAll: () => clips }) };
+                }
+                const document = {
+                    title: '第一张静图 - 抖音',
+                    querySelector: () => null,
+                    querySelectorAll: () => [
+                        picture('one', null), picture('two', []),
+                        picture('two', [movie('https://static.douyinstatic.com/test'), movie('https://v.douyinvod.com/video/tos/live.mp4')]),
+                        picture('three', []), picture('WEBPC_RELATED', [movie('https://example.org/unrelated')])
+                    ]
+                };
+                """)
+            let data = try XCTUnwrap(js.evaluateScript(script)?.toString())
+            XCTAssertNil(js.exception)
+            return HeadlessWebResult(html: "", finalURL: url.absoluteString, cookies: "", evalOutput: data)
+        }
+        let link = try XCTUnwrap(VideoLinkParser.parse("https://www.douyin.com/note/7300000000000000001"))
+        let result = try await adapter.parse(link: link, cookie: "")
+        XCTAssertEqual(result.medias.map(\.motionUrl), ["", "https://v.douyinvod.com/video/tos/live.mp4", ""])
+    }
+
+    func testBaiduLoginAndCleanupAfterFailedLocate() async throws {
+        let env = try makeEnv()
+        let adapter = env.service.baiduAdapter
+        let creds = CloudAccountCredentials(cookie: "BDUSS=test; STOKEN=ok")
+        PlatformMockURLProtocol.setHandler { _ in Self.jsonResponse(["result": ["username": "invalid"]]) }
+        do {
+            _ = try await adapter.validateCredentials(creds)
+            XCTFail("缺少 errno 的回包不能通过登录验证")
+        } catch { XCTAssertTrue(try env.accountStore.listCloudAccounts(for: .baidu).isEmpty) }
+        let deletions = LockedBox(0)
+        PlatformMockURLProtocol.setHandler { req in
+            let path = req.url?.path ?? ""
+            switch path {
+            case "/api/gettemplatevariable":
+                return Self.jsonResponse(["errno": 0, "result": ["username": "", "bdstoken": "token", "uk": "42"]])
+            case "/api/list":
+                return Self.jsonResponse(["errno": 0, "list": [["isdir": 1, "path": "/YunX临时转存", "server_filename": "YunX临时转存"]]])
+            case "/share/transfer":
+                return Self.jsonResponse(["errno": 0, "extra": ["list": [["to_fs_id": 345, "to": "/YunX临时转存/f.txt"]]]])
+            case "/api/report/user": return Self.jsonResponse(["errno": 0, "uinfo": "YQ=="])
+            case "/rest/2.0/pcs/file": return Self.jsonResponse(["errno": -1])
+            case "/api/filemanager":
+                XCTAssertTrue(req.url?.query?.contains("bdstoken=token") == true)
+                XCTAssertTrue(String(decoding: Self.requestBodyData(req), as: UTF8.self).contains("f.txt"))
+                deletions.withLock { $0 += 1 }
+                return Self.jsonResponse(["errno": 0, "info": [["errno": -10]]])
+            default: return Self.jsonResponse([:], status: 500)
+            }
+        }
+        let nick = try await adapter.validateCredentials(creds)
+        XCTAssertEqual(nick, "百度用户")
+        let account = try env.accountStore.saveCloudAccount(platform: .baidu, credentials: creds, nickname: nick)
+        let share = ShareSession(platform: .baidu, shareId: "x", extras: ["baidu_share_id": "22", "baidu_uk": "23"])
+        do {
+            _ = try await adapter.getShareDownloadLink(session: share, file: ShareFile(fid: "a", fname: "f.txt", isdir: false),
+                                                       account: account, preferNoSave: false)
+            XCTFail("取链失败应向调用者返回错误")
+        } catch {
+            XCTAssertEqual(deletions.get(), 1)
+            XCTAssertEqual(try env.db.fetchAllTempItems().first?.cleanupState, .failedRetryable)
+        }
+    }
+
+    func testBaiduP2PQueueAndFallback() async throws {
+        let env = try makeEnv()
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        env.settings.setDownloadDirectory(base.appendingPathComponent("output"))
+        env.settings.downloadRetryCount = 0
+        env.settings.baiduP2P.enabled = true
+        let account = try env.accountStore.saveCloudAccount(platform: .baidu,
+            credentials: .init(cookie: "BDUSS=test; STOKEN=ok"), nickname: "test")
+        let content = Data("trusted-content".utf8)
+        let cdn = "https://d.baidupcs.com/sample.bin"
+        let stages = LockedBox<[String]>([])
+        let mode = LockedBox(0)
+
+        PlatformMockURLProtocol.setHandler { req in
+            let path = req.url?.path ?? ""
+            let credential = req.value(forHTTPHeaderField: "Cookie")
+            switch path {
+            case "/api/gettemplatevariable": return Self.jsonResponse(["errno": 0, "result": ["uk": "98765432"]])
+            case "/api/report/user": return Self.jsonResponse(["errno": 0, "uinfo": "dGVzdA=="])
+            case "/rest/2.0/pcs/file":
+                XCTAssertTrue(req.url?.query?.contains("method=locatedownload") == true)
+                return Self.jsonResponse(["errno": 0, "urls": [["encrypt": 0, "rank": 1, "url": cdn]]])
+            case "/cms/fgid":
+                return Self.jsonResponse(["error_code": 0, "fgid": "0123456789abcdef0123456789abcdef", "fsize": content.count])
+            case "/cms/config":
+                stages.withLock { $0.append("off") }
+                XCTAssertTrue(req.url?.query?.contains("open_p2p_upload=0") == true)
+                XCTAssertNotNil(credential)
+                return Self.jsonResponse(["error_code": mode.get() == 2 ? 1 : 0])
+            case "/seed":
+                stages.withLock { $0.append("seed") }
+                XCTAssertNil(credential)
+                let peers = Data([16, 0, 50, 13, 16, 136, 144, 160, 64, 48, 80, 114, 4, 8, 0, 16, 1])
+                let packet = try BaiduPeerProtocol.packet(peers, code: BaiduPeerProtocol.responseCode, timestamp: 20, logID: 10)
+                return (200, [:], packet)
+            case "/pop/tpdata":
+                stages.withLock { $0.append("peer") }
+                XCTAssertNil(credential)
+                XCTAssertEqual(req.value(forHTTPHeaderField: "Range"), "bytes=0-14")
+                return (206, ["Content-Range": "bytes 0-14/15", "Content-Crc": String(HashAndCipher.crc32(content))],
+                        mode.get() == 0 ? content : Data(repeating: 0, count: 15))
+            case "/sample.bin":
+                stages.withLock { $0.append("cdn") }
+                XCTAssertNotNil(credential)
+                return (206, ["Content-Range": "bytes 0-14/15", "Content-MD5": HashAndCipher.md5Data(content).base64EncodedString()], content)
+            default:
+                XCTFail("意外的测试请求 \(path)")
+                return Self.jsonResponse([:], status: 400)
+            }
+        }
+        let manager = DownloadManager(database: env.db, settings: env.settings, httpClient: env.httpClient, cacheBaseURL: base)
+        let file = ShareFile(fid: "123", fname: "sample.bin", fsize: 15, isdir: false, fidToken: "/sample.bin")
+        let link = try await env.service.baiduAdapter.getPersonalDownloadLink(file: file, account: account)
+        let plan = try XCTUnwrap(link.baiduPlan)
+        XCTAssertEqual(link.downloadUrl, cdn)
+        for i in 0...2 {
+            stages.set([])
+            mode.set(i)
+            let id = try await manager.enqueue(url: cdn, fileName: file.fname, headers: link.headers, platform: "baidu",
+                                               baiduPlan: plan, startImmediately: false)
+            XCTAssertEqual(try env.db.baiduPlan(for: id), plan)
+            manager.start(taskId: id)
+            for _ in 0..<300 {
+                if let task = try env.db.fetchTask(id: id), task.status == .completed || task.status == .failed { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let task = try XCTUnwrap(env.db.fetchTask(id: id))
+            XCTAssertEqual(task.status, .completed, task.errorMsg)
+            await manager.pause(taskId: id)
+            XCTAssertEqual(try env.db.fetchTask(id: id)?.status, .completed)
+            XCTAssertNil(try env.db.baiduPlan(for: id))
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: task.savePath)), content)
+            XCTAssertEqual(stages.get(), [["off", "seed", "peer"], ["off", "seed", "peer", "cdn"], ["off", "cdn"]][i])
+        }
+        env.settings.baiduP2P.enabled = false
+        let ordinary = try await env.service.baiduAdapter.getPersonalDownloadLink(file: file, account: account)
+        XCTAssertNil(ordinary.baiduPlan)
+        XCTAssertEqual(ordinary.downloadUrl, cdn)
+    }
+}
+
+extension PlatformMockTests {
+    func testBaiduPartialResumeKeepsBlocksOnCDNFallback() async throws {
+        let env = try makeEnv()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let block = Int(BaiduPeerDownloader.blockSize)
+        let total = block + 9
+        let cdn = "https://appall.baidupcs.com/file"
+        let plan = BaiduP2PPlan(fgid: "example", uid: "99", fileSize: Int64(total),
+                               devuid: "abc", deviceId: "12", localTime: 1, serverTime: 2,
+                               sl: 120, fsl: -1, keys: [], cdnURLs: [cdn])
+        let requests = LockedBox<[String]>([])
+        let recover = LockedBox(false)
+        PlatformMockURLProtocol.setHandler { req in
+            XCTAssertEqual(req.url?.absoluteString, cdn)
+            let range = req.value(forHTTPHeaderField: "Range") ?? ""
+            requests.withLock { $0.append(range) }
+            if range == "bytes=0-\(block - 1)" {
+                return (206, ["Content-Range": "bytes 0-\(block - 1)/\(total)"], Data(repeating: 3, count: block))
+            }
+            let md5 = recover.get() ? HashAndCipher.md5Data(Data(repeating: 9, count: 9)).base64EncodedString() : "invalid"
+            return (206, ["Content-Range": "bytes \(block)-\(total - 1)/\(total)", "Content-MD5": md5], Data(repeating: 9, count: 9))
+        }
+        let downloader = BaiduPeerDownloader(plan: plan, settings: env.settings.baiduP2P, cookie: "BDUSS=a; STOKEN=b",
+                                             client: env.httpClient, budget: GlobalInflightBudget(), limiter: SpeedLimiter { 0 })
+        do {
+            _ = try await downloader.download(directory: folder, workers: 1, cdnOnly: true) { _, _, _ in }
+            XCTFail("错误的 Content-MD5 不能写入文件")
+        } catch {
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("part_0")).count, block)
+        }
+        recover.set(true)
+        let files = try await downloader.download(directory: folder, workers: 8, cdnOnly: true) { _, _, _ in }
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(try Data(contentsOf: files[0]), Data(repeating: 3, count: block) + Data(repeating: 9, count: 9))
+        XCTAssertEqual(requests.get(), ["bytes=0-\(block - 1)", "bytes=\(block)-\(total - 1)", "bytes=\(block)-\(total - 1)"])
     }
 }

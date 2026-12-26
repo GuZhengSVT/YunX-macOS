@@ -1,5 +1,5 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ 0a651c4 (BaiduApi.kt / BaiduConstants.kt)
+// Upstream reference: CYQawa/YunX @ efed58f (BaiduApi.kt / BaiduConstants.kt)
 
 import Foundation
 import YunXCore
@@ -28,34 +28,38 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
     private let httpClient: HTTPClient
     private let accountStore: AccountStore
     private let tempCoordinator: TempTransferCoordinator?
+    private let settings: SettingsStore
+    private let identities = LockedBox<[String: BaiduDownloadRequest.Identity]>([:])
     private let webBdstokenCache = LockedBox<[String: String]>([:])
 
     public init(
         httpClient: HTTPClient = .shared,
         accountStore: AccountStore,
-        tempCoordinator: TempTransferCoordinator? = nil
+        tempCoordinator: TempTransferCoordinator? = nil,
+        settings: SettingsStore = SettingsStore()
     ) {
         self.httpClient = httpClient
         self.accountStore = accountStore
         self.tempCoordinator = tempCoordinator
+        self.settings = settings
     }
 
     public static func isValidCookieShape(_ cookie: String) -> Bool {
-        cookie.contains("BDUSS=")
+        BaiduCookie.isComplete(cookie)
     }
 
     // MARK: - 凭证验证
 
     public func validateCredentials(_ creds: CloudAccountCredentials) async throws -> String {
-        let cookie = creds.cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cookie = BaiduCookie.sanitize(creds.cookie)
         guard Self.isValidCookieShape(cookie) else {
-            throw YunXError.invalidArgument("百度网盘 Cookie 缺少 BDUSS")
+            throw YunXError.invalidArgument("百度网盘 Cookie 需要 BDUSS 和网盘域的 STOKEN，请等待登录完成")
         }
-        guard let result = await fetchTemplateVariables(fields: "[\"username\",\"bdstoken\"]", cookie: cookie) else {
+        guard let result = try await fetchTemplateVariables(fields: "[\"username\"]", cookie: cookie) else {
             throw YunXError.authExpired("百度网盘 Cookie 已失效，请重新登录")
         }
         let username = PlatformHelpers.jsonString(result["username"]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return username.isEmpty ? "百度用户" : username
+        return username.isEmpty || username.lowercased() == "null" ? "百度用户" : username
     }
 
     // MARK: - 分享浏览与下载
@@ -118,6 +122,14 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
         let fpStr = (try? accountStore.accountFingerprint(platform: .baidu, id: account.id))
             ?? HashAndCipher.sha256Hex(cookie)
 
+        var shareId = session.extras["baidu_share_id"] ?? ""
+        var uk = session.extras["baidu_uk"] ?? ""
+        if shareId.isEmpty || uk.isEmpty {
+            let list = try await fetchSharePage(surl: session.shareId, sekey: session.stoken, dir: "/", cookie: cookie, page: 1)
+            shareId = list.shareId
+            uk = list.uk
+        }
+
         let tempId = try tempCoordinator?.registerPreparing(
             platform: .baidu,
             accountId: account.id,
@@ -128,26 +140,22 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
             cleanupTiming: .immediateAfterLink
         )
 
-        var shareId = session.extras["baidu_share_id"] ?? ""
-        var uk = session.extras["baidu_uk"] ?? ""
-        if shareId.isEmpty || uk.isEmpty {
-            let list = try await fetchSharePage(surl: session.shareId, sekey: session.stoken, dir: "/", cookie: cookie, page: 1)
-            shareId = list.shareId
-            uk = list.uk
-        }
-
-        let transferred = try await transferItems(
-            shareId: shareId,
-            uk: uk,
-            sekey: session.stoken,
-            fsIds: [file.fid],
-            toDir: toDir,
-            cookie: cookie,
-            bdstoken: bdstoken
-        )
-        guard let firstSaved = transferred.first else {
+        let transferred: [(fsId: String, path: String)]
+        do {
+            transferred = try await transferItems(
+                shareId: shareId, uk: uk, sekey: session.stoken, fsIds: [file.fid],
+                toDir: toDir, cookie: cookie, bdstoken: bdstoken
+            )
+        } catch {
             if let tempId {
-                try? tempCoordinator?.markImmediateCleanupOutcome(id: tempId, outcome: .alreadyGone)
+                try? tempCoordinator?.markImmediateCleanupOutcome(id: tempId, outcome: .authOrOwnershipMismatch("未能确认临时转存结果，请核对网盘"))
+            }
+            throw error
+        }
+        guard let firstSaved = transferred.first,
+              Self.isTransferredFile(firstSaved.path, in: toDir) else {
+            if let tempId {
+                try? tempCoordinator?.markImmediateCleanupOutcome(id: tempId, outcome: .authOrOwnershipMismatch("转存路径不明确，请核对网盘"))
             }
             throw YunXError.server(code: "TRANSFER", message: "百度临时转存未返回新文件")
         }
@@ -156,16 +164,21 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
             try? tempCoordinator?.attachRemoteObject(id: tempId, remoteObjectId: firstSaved.path, remoteParentId: toDir, usageState: .preparing)
         }
 
-        let locateResult: Result<String, Error>
+        let locateResult: Result<LocatedDownload, Error>
         do {
-            let direct = try await locateDownload(path: firstSaved.path, cookie: cookie)
+            let direct = try await locateDownload(path: firstSaved.path, fsId: firstSaved.fsId, size: file.fsize, cookie: cookie)
             locateResult = .success(direct)
         } catch {
             locateResult = .failure(error)
         }
 
-        // locatedownload 直链自带签名且删除不影响下载：立即清理临时转存文件
-        let outcome = await cleanupTempObject(remoteObjectId: firstSaved.path, account: account)
+        // 取链被取消也必须完成清理。始终只处理转存回包中的确切文件。
+        let outcome = await Task { await self.cleanupTempObject(remoteObjectId: firstSaved.path, account: account) }.value
+        switch outcome {
+        case .deleted, .alreadyGone: break
+        case .retryableFailure, .authOrOwnershipMismatch:
+            DiagnosticLog.shared.warn(.network, "百度临时转存清理失败，可在下载管理中核查")
+        }
         if let tempId {
             try? tempCoordinator?.markImmediateCleanupOutcome(id: tempId, outcome: outcome)
         }
@@ -174,19 +187,30 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
         return DownloadLink(
             fid: file.fid,
             filename: file.fname,
-            downloadUrl: directUrl,
+            downloadUrl: directUrl.url,
             size: file.fsize,
             cleanupDirFid: nil,
             headers: [
                 "Cookie": cookie,
                 "User-Agent": Self.netdiskUserAgent
             ],
-            tempTransferId: tempId
+            tempTransferId: tempId,
+            baiduPlan: directUrl.plan
         )
     }
 
+    static func isTransferredFile(_ path: String, in directory: String) -> Bool {
+        let prefix = directory == "/" ? "/" : directory + "/"
+        guard path.hasPrefix(prefix) else { return false }
+        let name = String(path.dropFirst(prefix.count))
+        return name != tempRootFolderName && DownloadPathPolicy.cloudNameError(name) == nil
+    }
+
     public func cleanupTempObject(remoteObjectId: String, account: CloudAccountRecord) async -> RemoteCleanupOutcome {
-        guard !remoteObjectId.isEmpty else { return .alreadyGone }
+        guard Self.isTransferredFile(remoteObjectId, in: "/\(Self.tempRootFolderName)") ||
+                Self.isTransferredFile(remoteObjectId, in: "/") else {
+            return .authOrOwnershipMismatch("百度临时文件路径不明确，请人工核查")
+        }
         do {
             let bdstoken = try await requireWebBdstoken(account: account)
             let ok = try await performDelete(paths: [remoteObjectId], cookie: account.credentials.cookie, bdstoken: bdstoken)
@@ -219,7 +243,7 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
             shareId: shareId,
             uk: uk,
             sekey: session.stoken,
-            fsIds: files.map(\.fid),
+            fsIds: files.map(resolvedFsId(for:)),
             toDir: targetDirId.isEmpty ? "/" : targetDirId,
             cookie: account.credentials.cookie,
             bdstoken: bdstoken
@@ -246,17 +270,19 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
     public func getPersonalDownloadLink(file: ShareFile, account: CloudAccountRecord) async throws -> DownloadLink {
         let cookie = account.credentials.cookie
         if !file.fidToken.isEmpty {
-            if let direct = try? await locateDownload(path: file.fidToken, cookie: cookie) {
+            if let direct = try? await locateDownload(path: file.fidToken, fsId: file.fid, size: file.fsize, cookie: cookie) {
                 return DownloadLink(
                     fid: file.fid,
                     filename: file.fname,
-                    downloadUrl: direct,
+                    downloadUrl: direct.url,
                     size: file.fsize,
-                    headers: ["Cookie": cookie, "User-Agent": Self.netdiskUserAgent]
+                    headers: ["Cookie": cookie, "User-Agent": Self.netdiskUserAgent],
+                    baiduPlan: direct.plan
                 )
             }
         }
         let bdstoken = try await requireWebBdstoken(account: account)
+        try Task.checkCancellation()
         let encFsIds = "[\"\(file.fid)\"]".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "[]"
         let url = URL(string: "https://pan.baidu.com/api/filemetas?dlink=1&fsids=\(encFsIds)&bdstoken=\(bdstoken)&clienttype=0&app_id=\(Self.appId)&web=1")!
         let resp = try await httpClient.get(url, headers: [
@@ -267,7 +293,7 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
         try checkErrno(json, fallback: "获取百度个人文件直链失败")
         let info = json["info"] as? [[String: Any]]
         let dlink = PlatformHelpers.jsonString(info?.first?["dlink"])
-        guard !dlink.isEmpty else {
+        guard BaiduP2PPlan.isCDN(dlink) else {
             throw YunXError.server(code: "NOLINK", message: "百度未返回文件 dlink")
         }
         return DownloadLink(
@@ -320,7 +346,7 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
 
     public func rename(file: ShareFile, newName: String, account: CloudAccountRecord) async throws {
         let bdstoken = try await requireWebBdstoken(account: account)
-        let path = file.fidToken.isEmpty ? (file.pdirFid == "/" ? "/\(file.fname)" : "\(file.pdirFid)/\(file.fname)") : file.fidToken
+        let path = resolvedPath(for: file)
         let listData = try JSONSerialization.data(withJSONObject: [["path": path, "newname": newName]])
         let listJson = String(data: listData, encoding: .utf8) ?? "[]"
         let url = URL(string: "https://yun.baidu.com/api/filemanager?async=0&onnest=fail&opera=rename&bdstoken=\(bdstoken)&clienttype=0&app_id=\(Self.appId)&web=1")!
@@ -342,7 +368,7 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
         let bdstoken = try await requireWebBdstoken(account: account)
         let dest = targetDirId.isEmpty ? "/" : targetDirId
         let items: [[String: String]] = files.map { f in
-            let p = f.fidToken.isEmpty ? (f.pdirFid == "/" ? "/\(f.fname)" : "\(f.pdirFid)/\(f.fname)") : f.fidToken
+            let p = resolvedPath(for: f)
             let name = (p as NSString).lastPathComponent
             return ["path": p, "dest": dest, "newname": name]
         }
@@ -365,9 +391,7 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
     public func delete(files: [ShareFile], account: CloudAccountRecord) async throws {
         guard !files.isEmpty else { return }
         let bdstoken = try await requireWebBdstoken(account: account)
-        let paths = files.map { f in
-            f.fidToken.isEmpty ? (f.pdirFid == "/" ? "/\(f.fname)" : "\(f.pdirFid)/\(f.fname)") : f.fidToken
-        }
+        let paths = files.map(resolvedPath(for:))
         _ = try await performDelete(paths: paths, cookie: account.credentials.cookie, bdstoken: bdstoken)
     }
 
@@ -381,7 +405,7 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
         }
         let period = try ShareExpire.baiduPeriod(request.expiredType)
         let bdstoken = try await requireWebBdstoken(account: account)
-        let fidListStr = "[\(request.files.map(\.fid).joined(separator: ","))]"
+        let fidListStr = "[\(request.files.map(resolvedFsId(for:)).joined(separator: ","))]"
         let url = URL(string: "https://pan.baidu.com/share/set?channel=chunlei&web=1&app_id=\(Self.appId)&bdstoken=\(bdstoken)&clienttype=0")!
         let rawBody = "fid_list=\(urlEncode(fidListStr))&schannel=4&channel_list=%5B%5D&period=\(period)&pwd=\(urlEncode(cleanPwd))"
         let resp = try await httpClient.post(
@@ -524,31 +548,33 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
 
     // MARK: - 内部实现细节
 
-    private func fetchTemplateVariables(fields: String, cookie: String) async -> [String: Any]? {
+    private func fetchTemplateVariables(fields: String, cookie: String) async throws -> [String: Any]? {
         let enc = urlEncode(fields)
         let url = URL(string: "https://pan.baidu.com/api/gettemplatevariable?clienttype=0&app_id=\(Self.appId)&web=1&fields=\(enc)")!
-        guard let resp = try? await httpClient.get(url, headers: [
+        let resp = try await httpClient.get(url, headers: [
             "Cookie": cookie,
-            "User-Agent": Self.webUserAgent
-        ]),
-        resp.isSuccessful,
-        let obj = try? resp.jsonObject(),
-        PlatformHelpers.jsonInt(obj["errno"]) == 0 else {
-            return nil
+            "User-Agent": Self.webUserAgent,
+            "Referer": "https://pan.baidu.com/"
+        ], allowRedirects: false, timeout: 15)
+        guard resp.isSuccessful else {
+            throw YunXError.network("百度网盘账号验证请求失败（HTTP \(resp.statusCode)），请稍后重试")
         }
+        let obj = try resp.jsonObject()
+        guard PlatformHelpers.jsonString(obj["errno"]) == "0" else { return nil }
         return obj["result"] as? [String: Any]
     }
 
     private func requireWebBdstoken(account: CloudAccountRecord) async throws -> String {
-        if let cached = webBdstokenCache.withLock({ $0[account.id] }), !cached.isEmpty {
+        let cacheKey = HashAndCipher.sha256Hex(account.credentials.cookie)
+        if let cached = webBdstokenCache.withLock({ $0[cacheKey] }), !cached.isEmpty {
             return cached
         }
-        guard let res = await fetchTemplateVariables(fields: "[\"bdstoken\"]", cookie: account.credentials.cookie),
+        guard let res = try await fetchTemplateVariables(fields: "[\"bdstoken\"]", cookie: account.credentials.cookie),
               let token = (res["bdstoken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty else {
             throw YunXError.authExpired("获取百度 bdstoken 失败，请检查账号登录状态")
         }
-        webBdstokenCache.withLock { $0[account.id] = token }
+        webBdstokenCache.withLock { $0[cacheKey] = token }
         return token
     }
 
@@ -622,7 +648,7 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
                 fsize: PlatformHelpers.jsonInt64(item["size"]),
                 isdir: isdir,
                 pdirFid: path,
-                fidToken: "",
+                fidToken: isdir ? fsId : "",
                 modifyTime: PlatformHelpers.jsonString(item["server_mtime"])
             )
         }
@@ -669,7 +695,12 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
             }
             var fresh = 0
             for item in array {
-                let path = PlatformHelpers.jsonString(item["path"])
+                let isdir = PlatformHelpers.jsonInt(item["isdir"]) == 1
+                let fname = PlatformHelpers.jsonString(item["server_filename"])
+                let rawPath = PlatformHelpers.jsonString(item["path"])
+                let path = rawPath.isEmpty
+                    ? (dir == "/" ? "/\(fname)" : "\(dir.hasSuffix("/") ? String(dir.dropLast()) : dir)/\(fname)")
+                    : rawPath
                 let fsId = PlatformHelpers.jsonString(item["fs_id"])
                 let uniqueKey = fsId.isEmpty ? path : fsId
                 guard !uniqueKey.isEmpty, seen.insert(uniqueKey).inserted else { continue }
@@ -679,12 +710,12 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
                     ?? FileThumbnail.make(url: thumbs?["url2"] as? String, headers: thumbHeaders)
                     ?? FileThumbnail.make(url: thumbs?["url1"] as? String, headers: thumbHeaders)
                 files.append(ShareFile(
-                    fid: fsId,
-                    fname: PlatformHelpers.jsonString(item["server_filename"]),
+                    fid: isdir ? path : fsId,
+                    fname: fname,
                     fsize: PlatformHelpers.jsonInt64(item["size"]),
-                    isdir: PlatformHelpers.jsonInt(item["isdir"]) == 1,
+                    isdir: isdir,
                     pdirFid: dir,
-                    fidToken: path,
+                    fidToken: isdir ? fsId : path,
                     modifyTime: PlatformHelpers.jsonString(item["server_mtime"]),
                     thumbnail: thumb
                 ))
@@ -757,38 +788,72 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
         return list.compactMap { entry in
             let newId = PlatformHelpers.jsonString(entry["to_fs_id"])
             guard !newId.isEmpty else { return nil }
-            let newPath = PlatformHelpers.jsonString(entry["to"]).nilIfEmpty ?? "\(toDir)/"
+            let newPath = PlatformHelpers.jsonString(entry["to"])
             return (newId, newPath)
         }
     }
 
-    private func locateDownload(path: String, cookie: String) async throws -> String {
-        let timeSec = Int64(Date().timeIntervalSince1970)
-        let urlStr = "https://d.pcs.baidu.com/rest/2.0/pcs/file?method=locatedownload&app_id=\(Self.appId)&clienttype=17&ver=4.0&ant=1&check_blue=1&es=1&esl=1&apn_id=1_-1&freeisp=0&queryfree=0&use=1&dtype=1&eck=1&ehps=1&err_ver=1.0&network_type=WIFI&channel=0&path=\(urlEncode(path))&time=\(timeSec)&rand=5ed606e9da222cde0474cdf70eda884b&devuid=0F1E9FC2E084472DA5A61C4CF4C759AF&cuid=0F1E9FC2E084472DA5A61C4CF4C759AF&deviceid=348642637967375013&psign=860a071f77c860e8cea06e4e54c518f3&version=2.2.111.34&version_app=12.24.6&vip=0"
-        let resp = try await httpClient.post(
-            URL(string: urlStr)!,
-            headers: [
-                "Cookie": cookie,
-                "User-Agent": Self.netdiskUserAgent,
-                "Content-Type": "application/x-www-form-urlencoded"
-            ],
-            body: Data("0".utf8)
+    private struct LocatedDownload {
+        let url: String
+        let plan: BaiduP2PPlan?
+    }
+
+    private func identity(cookie: String, bduss: String) async throws -> BaiduDownloadRequest.Identity {
+        let cacheKey = HashAndCipher.sha256Hex(cookie)
+        if let cached = identities.withLock({ $0[cacheKey] }) { return cached }
+        guard let fields = try await fetchTemplateVariables(fields: "[\"uk\"]", cookie: cookie) else {
+            throw YunXError.authExpired("无法确认百度网盘账号，请重新登录")
+        }
+        let uid = PlatformHelpers.jsonString(fields["uk"])
+        let response = try? await httpClient.postForm(
+            URL(string: "https://pan.baidu.com/api/report/user")!,
+            headers: ["Cookie": cookie, "User-Agent": Self.webUserAgent, "X-Requested-With": "XMLHttpRequest"],
+            fields: [("action", "pc_uniyunguanjia_login"), ("timestamp", String(Int64(Date().timeIntervalSince1970)))],
+            allowRedirects: false
         )
-        let json = try resp.jsonObject()
-        try checkErrno(json, fallback: "百度获取高速直链失败")
-        let candidates = ((json["urls"] as? [[String: Any]]) ?? []).filter {
-            !PlatformHelpers.jsonString($0["url"]).isEmpty
+        try Task.checkCancellation()
+        let json = try? response?.jsonObject()
+        let uinfo = response?.isSuccessful == true && PlatformHelpers.jsonString(json?["errno"]) == "0"
+            ? json?["uinfo"] as? String : nil
+        let identity = try BaiduDownloadRequest.Identity(uid: uid, bduss: bduss, uinfo: uinfo)
+        if !identity.sessionKey.isEmpty { identities.withLock { $0[cacheKey] = identity } }
+        return identity
+    }
+
+    private func locateDownload(path: String, fsId: String, size: Int64, cookie: String) async throws -> LocatedDownload {
+        guard let bduss = BaiduCookie.fields(cookie)["BDUSS"], BaiduCookie.isComplete(cookie) else {
+            throw YunXError.loginRequired("请先完成百度网盘登录")
         }
-        let plainHttps = candidates.first {
-            PlatformHelpers.jsonInt($0["encrypt"]) == 0 && PlatformHelpers.jsonString($0["url"]).hasPrefix("https://")
+        let identity = try await identity(cookie: cookie, bduss: bduss)
+        let request = try BaiduDownloadRequest(path: path, bduss: bduss, identity: identity, time: Int64(Date().timeIntervalSince1970))
+        let response = try await httpClient.post(
+            request.url, headers: [
+                "Cookie": cookie, "User-Agent": BaiduP2PPlan.userAgent,
+                "Accept": "*/*", "Content-Type": "application/x-www-form-urlencoded"
+            ], body: Data("0".utf8), allowRedirects: false
+        )
+        guard response.isSuccessful else { throw YunXError.network("百度网盘取链失败，请稍后重试") }
+        let json = try response.jsonObject()
+        try checkErrno(json, fallback: "百度获取下载地址失败")
+        let urls = BaiduDownloadRequest.cdnURLs(json)
+        guard let first = urls.first else {
+            throw YunXError.server(code: "NOLINK", message: "百度未返回可用的 HTTPS 下载地址")
         }
-        let plainAny = candidates.first { PlatformHelpers.jsonInt($0["encrypt"]) == 0 }
-        let httpsAny = candidates.first { PlatformHelpers.jsonString($0["url"]).hasPrefix("https://") }
-        guard let picked = plainHttps ?? plainAny ?? httpsAny ?? candidates.first,
-              let direct = (picked["url"] as? String), !direct.isEmpty else {
-            throw YunXError.server(code: "NOLINK", message: "百度未返回可用下载地址")
+        let cdn = LocatedDownload(url: first, plan: nil)
+        guard settings.baiduP2P.enabled, !fsId.isEmpty else { return cdn }
+        let query = HTTPClient.formEncodedBody([("method", "query"), ("fsid", fsId), ("uk", identity.uid), ("path", path)])
+        guard let url = URL(string: "https://pan.baidu.com/cms/fgid?\(query)"),
+              let info = try? await httpClient.get(url, headers: ["Cookie": cookie, "User-Agent": Self.webUserAgent], allowRedirects: false),
+              info.isSuccessful, let file = try? info.jsonObject(), PlatformHelpers.jsonString(file["error_code"]) == "0",
+              let fgid = file["fgid"] as? String, !fgid.isEmpty, fgid.utf8.count <= 256 else {
+            try Task.checkCancellation()
+            DiagnosticLog.shared.warn(.download, "百度 P2P 资源信息不可用，已改用 CDN")
+            return cdn
         }
-        return direct
+        let remoteSize = PlatformHelpers.jsonInt64(file["fsize"])
+        let total = size > 0 ? size : remoteSize
+        guard total > 0, remoteSize <= 0 || remoteSize == total else { return cdn }
+        return LocatedDownload(url: first, plan: request.plan(json: json, fgid: fgid, size: total, urls: urls))
     }
 
     private func performDelete(paths: [String], cookie: String, bdstoken: String) async throws -> Bool {
@@ -805,8 +870,15 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
             fields: [("filelist", listStr)]
         )
         let json = try resp.jsonObject()
-        let errno = PlatformHelpers.jsonInt(json["errno"])
-        if errno == 0 { return true }
+        guard resp.isSuccessful, let errno = Int(PlatformHelpers.jsonString(json["errno"])) else {
+            throw YunXError.network("百度未确认删除结果")
+        }
+        if errno == 0 {
+            for item in json["info"] as? [[String: Any]] ?? [] {
+                try checkErrno(item, fallback: "百度文件删除失败")
+            }
+            return true
+        }
         try checkErrno(json, fallback: "百度删除文件失败")
         return false
     }
@@ -849,7 +921,7 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
     }
 
     private func checkErrno(_ json: [String: Any], fallback: String) throws {
-        let errno = PlatformHelpers.jsonInt(json["errno"])
+        let errno = PlatformHelpers.jsonInt(json["errno"] ?? json["error_code"])
         guard errno != 0 else { return }
         if errno == -6 {
             throw YunXError.authExpired("百度网盘登录态已过期 (errno=-6)")
@@ -868,6 +940,27 @@ public final class BaiduAdapter: CloudDriveAdapter, @unchecked Sendable {
         case 30: return ShareExpire.thirtyDays
         default: return ShareExpire.unknown
         }
+    }
+
+    private func resolvedPath(for file: ShareFile) -> String {
+        if file.isdir {
+            if file.fid.hasPrefix("/") { return file.fid }
+            if file.fidToken.hasPrefix("/") { return file.fidToken }
+        } else if file.fidToken.hasPrefix("/") {
+            return file.fidToken
+        }
+        if !file.isdir, !file.fidToken.isEmpty {
+            return file.fidToken
+        }
+        let base = file.pdirFid.isEmpty ? "/" : file.pdirFid
+        return base == "/" ? "/\(file.fname)" : "\(base.hasSuffix("/") ? String(base.dropLast()) : base)/\(file.fname)"
+    }
+
+    private func resolvedFsId(for file: ShareFile) -> String {
+        if file.isdir, !file.fidToken.isEmpty, !file.fidToken.hasPrefix("/") {
+            return file.fidToken
+        }
+        return file.fid
     }
 
     private func urlEncode(_ raw: String) -> String {

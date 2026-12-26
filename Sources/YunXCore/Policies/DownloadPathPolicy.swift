@@ -1,5 +1,5 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ 0a651c4 (DownloadPathPolicy.kt)
+// Upstream reference: CYQawa/YunX @ efed58f (DownloadPathPolicy.kt)
 
 import Foundation
 
@@ -19,7 +19,8 @@ public enum DownloadPathPolicy {
         if normalized.hasPrefix("/") { return nil }
         let trailingSlash = normalized.hasSuffix("/")
         let rawSegments = normalized.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        for seg in rawSegments {
+        for raw in rawSegments {
+            let seg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if seg == "." || seg == ".." {
                 return nil
             }
@@ -47,6 +48,7 @@ public enum DownloadPathPolicy {
             with: "_",
             options: .regularExpression
         ).trimmingCharacters(in: .whitespacesAndNewlines)
+        if replaced == "." || replaced == ".." { return "" }
         guard replaced.count > 120 else { return replaced }
         if let dot = replaced.lastIndex(of: "."), dot != replaced.startIndex {
             let base = String(replaced[..<dot])

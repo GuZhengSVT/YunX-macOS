@@ -82,7 +82,9 @@ public struct CloudAccountCredentials: Equatable, Codable, Sendable {
 
     public func isLoggedIn(for platform: CloudPlatform) -> Bool {
         switch platform {
-        case .quark, .uc, .baidu, .c139, .pan115, .lanzou:
+        case .baidu:
+            return BaiduCookie.isComplete(cookie)
+        case .quark, .uc, .c139, .pan115, .lanzou:
             return !cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .xunlei, .pan123, .guangya:
             return !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

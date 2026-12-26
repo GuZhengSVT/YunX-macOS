@@ -46,6 +46,26 @@ public struct DownloadStats: Equatable, Sendable {
     }
 }
 
+/// 频繁刷新的队列只读显示字段，避免把包含凭证的完整任务带入视图。
+public struct DownloadTaskSummary: Identifiable, Equatable, Sendable {
+    public let id: Int64
+    public let fileName: String
+    public let totalSize: Int64
+    public let downloadedSize: Int64
+    public let status: DownloadStatus
+    public let errorMsg: String
+    public let savePath: String
+    public let platform: String
+    public let audioOnly: Bool
+    public let avgSpeed: Int64
+    public let createTime: Int64
+    public let companionPath: String
+
+    public var savedURLs: [URL] {
+        [savePath, companionPath].filter { !$0.isEmpty }.map { URL(fileURLWithPath: $0) }
+    }
+}
+
 public struct DownloadTaskRecord: Identifiable, Equatable, Codable, Sendable {
     public var id: Int64
     public var url: String
@@ -70,6 +90,7 @@ public struct DownloadTaskRecord: Identifiable, Equatable, Codable, Sendable {
     public var avgSpeed: Int64
     public var createTime: Int64
     public var tempTransferId: Int64?
+    public var companionPath: String
 
     public init(
         id: Int64 = 0,
@@ -94,7 +115,8 @@ public struct DownloadTaskRecord: Identifiable, Equatable, Codable, Sendable {
         audioOnly: Bool = false,
         avgSpeed: Int64 = 0,
         createTime: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
-        tempTransferId: Int64? = nil
+        tempTransferId: Int64? = nil,
+        companionPath: String = ""
     ) {
         self.id = id
         self.url = url
@@ -119,6 +141,7 @@ public struct DownloadTaskRecord: Identifiable, Equatable, Codable, Sendable {
         self.avgSpeed = avgSpeed
         self.createTime = createTime
         self.tempTransferId = tempTransferId
+        self.companionPath = companionPath
     }
 
     public var parsedHeaders: [String: String] {

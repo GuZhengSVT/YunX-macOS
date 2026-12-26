@@ -269,6 +269,9 @@ public final class XunleiAdapter: CloudDriveAdapter, @unchecked Sendable {
             "Accept-Language": "zh-CN"
         ])
         guard resp.isSuccessful else {
+            if (500...599).contains(resp.statusCode) {
+                throw YunXError.network("迅雷口令解析服务暂时不可用，请稍后重试")
+            }
             throw YunXError.server(code: "HTTP \(resp.statusCode)", message: "迅雷口令解析失败 (HTTP \(resp.statusCode))")
         }
         let json = try resp.jsonObject()

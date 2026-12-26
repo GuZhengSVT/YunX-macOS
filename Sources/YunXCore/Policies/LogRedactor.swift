@@ -1,12 +1,12 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ 0a651c4 (LogRedactor.kt)
+// Upstream reference: CYQawa/YunX @ efed58f (LogRedactor.kt)
 
 import Foundation
 
 public enum LogRedactor {
-    private static let absoluteUrlRegex = RegexHelp.compile(#"https?://[^\s"'<>]+"#, caseInsensitive: true)
+    private static let absoluteUrlRegex = RegexHelp.compile(#"(?:https?|baidu-p2p)://[^\s"'<>]+"#, caseInsensitive: true)
     private static let secretRegex = RegexHelp.compile(
-        #"\b(cookie|authorization|access[_-]?token|refresh[_-]?token|captcha[_-]?token|bduss|stoken|__puus|__pus|rmkey|signature|sign)\b(\s*[=:]\s*)([^\s,;]+)"#,
+        #"\b(cookie|authorization|access[_-]?token|refresh[_-]?token|captcha[_-]?token|bduss|stoken|__puus|__pus|rmkey|signature|sign)\b(["']?\s*[=:]\s*["']?)((?:(?:bearer|basic|token)[ \t]+)?[^\s,;"']+)"#,
         caseInsensitive: true
     )
 
@@ -14,6 +14,7 @@ public enum LogRedactor {
         guard let raw = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return "<none>"
         }
+        if raw.lowercased().hasPrefix("baidu-p2p://") { return "baidu-p2p://<redacted>" }
         guard let parsed = URL(string: raw) else {
             return "<invalid-url>"
         }

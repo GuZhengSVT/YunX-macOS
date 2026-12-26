@@ -44,8 +44,19 @@ public final class AccountStore: @unchecked Sendable {
         }
     }
 
+    public func availableCloudAccounts(for platform: CloudPlatform) throws -> [CloudAccountRecord] {
+        let accounts = try listCloudAccounts(for: platform)
+        guard platform == .baidu else { return accounts }
+        return accounts.compactMap { account in
+            var account = account
+            guard account.credentials.isLoggedIn(for: .baidu) else { return nil }
+            account.credentials.cookie = BaiduCookie.sanitize(account.credentials.cookie)
+            return account
+        }
+    }
+
     public func activeCloudAccount(for platform: CloudPlatform) throws -> CloudAccountRecord? {
-        try listCloudAccounts(for: platform).first
+        try availableCloudAccounts(for: platform).first
     }
 
     public func cloudAccount(platform: CloudPlatform, id: String) throws -> CloudAccountRecord? {
@@ -64,6 +75,13 @@ public final class AccountStore: @unchecked Sendable {
         remark: String? = nil,
         updatedAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> CloudAccountRecord {
+        var credentials = credentials
+        if platform == .baidu {
+            credentials.cookie = BaiduCookie.sanitize(credentials.cookie)
+            guard credentials.isLoggedIn(for: platform) else {
+                throw YunXError.invalidArgument("百度登录信息不完整，需要 BDUSS 和网盘域的 STOKEN")
+            }
+        }
         let existingList = try listCloudAccounts(for: platform)
         let primaryExisting = existingList.first
 

@@ -127,6 +127,7 @@ public final class TempTransferCoordinator: @unchecked Sendable {
     /// 针对指定条目立即执行清理（用于完成、删除、预览关闭或弹窗取消）
     public func cleanupIfEligible(itemId: Int64, cleaner: RemoteTempCleaner) async throws -> TempCleanupState {
         guard var item = try database.fetchTempItem(id: itemId) else { return .cleaned }
+        if item.cleanupState == .cleaned || item.cleanupState == .kept { return item.cleanupState }
         if item.ownership == .userSaved {
             item.cleanupState = .kept
             try database.updateTempItem(item)

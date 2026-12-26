@@ -43,7 +43,10 @@ public final class GlobalInflightBudget: @unchecked Sendable {
                 cont.resume()
             }
         }
-        try Task.checkCancellation()
+        if Task.isCancelled {
+            release()
+            throw CancellationError()
+        }
     }
 
     public func release() {
@@ -78,8 +81,8 @@ public final class SpeedLimiter: @unchecked Sendable {
     }
 
     public func throttle(bytes: Int64) async throws {
-        guard bytes > 0 else { return }
-        while true {
+        var remaining = Double(bytes)
+        while remaining > 0 {
             try Task.checkCancellation()
             let limit = limitProvider()
             guard limit > 0 else { return }
@@ -89,14 +92,13 @@ public final class SpeedLimiter: @unchecked Sendable {
                 let elapsed = max(0, now - st.lastRefillTime)
                 st.lastRefillTime = now
                 st.tokens = min(Double(limit), st.tokens + elapsed * Double(limit))
-                if st.tokens >= Double(bytes) {
-                    st.tokens -= Double(bytes)
-                    return nil
-                } else {
-                    let deficit = Double(bytes) - st.tokens
-                    let waitSec = min(max(deficit / Double(limit), 0.001), 0.2)
-                    return UInt64(waitSec * 1_000_000_000)
-                }
+                // 单次写入可以超过一秒的配额，分次消费，避免等待一个永远装不满的令牌桶。
+                let used = min(remaining, st.tokens)
+                st.tokens -= used
+                remaining -= used
+                if remaining == 0 { return nil }
+                let waitSec = min(max(remaining / Double(limit), 0.001), 0.2)
+                return UInt64(waitSec * 1_000_000_000)
             }
             guard let waitNs else { return }
             try await Task.sleep(nanoseconds: waitNs)

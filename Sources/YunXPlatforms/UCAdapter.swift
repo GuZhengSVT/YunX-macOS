@@ -48,8 +48,16 @@ public final class UCAdapter: CloudDriveAdapter, @unchecked Sendable {
             throw YunXError.invalidArgument("UC Cookie 缺少 __pus 或 __puus")
         }
         let url = URL(string: "https://drive.uc.cn/account/info")!
-        let resp = try await httpClient.get(url, headers: ["Cookie": cookie, "User-Agent": Self.userAgent])
-        guard resp.isSuccessful, let obj = try? resp.jsonObject(), PlatformHelpers.jsonBool(obj["success"]) else {
+        let resp = try await httpClient.get(url, headers: [
+            "Cookie": cookie,
+            "User-Agent": Self.userAgent,
+            "Referer": Self.referer
+        ], allowRedirects: false, timeout: 15)
+        guard resp.isSuccessful else {
+            throw YunXError.network("UC 网盘账号验证请求失败（HTTP \(resp.statusCode)），请稍后重试")
+        }
+        let obj = try resp.jsonObject()
+        guard PlatformHelpers.jsonBool(obj["success"]) else {
             throw YunXError.authExpired("UC Cookie 已失效，请重新登录")
         }
         let data = obj["data"] as? [String: Any]
