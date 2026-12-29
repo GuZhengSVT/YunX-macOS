@@ -15,6 +15,7 @@ struct QuickResolveView: View {
     @State private var outcome: UnifiedResolveOutcome?
     @State private var message = ""
     @State private var busy = false
+    @State private var resolution: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -22,6 +23,9 @@ struct QuickResolveView: View {
                 Label("云析快捷解析", systemImage: "icloud.and.arrow.down").font(.headline)
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
+                if let resolution {
+                    Button("取消") { resolution.cancel() }
+                }
                 Button("下载管理") { open(.downloads) }
                 Button("主窗口") { open(.resolve) }
             }
@@ -47,7 +51,7 @@ struct QuickResolveView: View {
                     Button("粘贴") {
                         input = NSPasteboard.general.string(forType: .string) ?? ""
                     }
-                    Button("解析") { run { try await resolve() } }
+                    Button("解析") { resolution = run { try await resolve() } }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                         .disabled(model.isResolving || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -66,10 +70,14 @@ struct QuickResolveView: View {
         switch value {
         case .video(let video):
             Text(video.title.isEmpty ? video.platform.displayName : video.title).lineLimit(2).bold()
+            if let notice = video.notice {
+                Text(notice).font(.caption).foregroundStyle(.orange).lineLimit(2)
+            }
             resultList {
                 ForEach(video.medias.indices, id: \.self) { idx in
                     let item = video.medias[idx]
-                    downloadRow(item.fileName) { try await model.enqueueMedia(item) }
+                    let name = item.partLabel.isEmpty ? item.fileName : item.partLabel
+                    downloadRow(item.quality.isEmpty ? name : "\(item.quality) · \(name)") { try await model.enqueueMedia(item) }
                 }
             }
         case .cloudShare(let session, let files, _), .githubRepo(let session, _, let files), .githubAccount(let session, let files):
@@ -126,18 +134,23 @@ struct QuickResolveView: View {
         }
     }
 
-    private func run(_ action: @escaping @MainActor () async throws -> Void) {
+    @discardableResult
+    private func run(_ action: @escaping @MainActor () async throws -> Void) -> Task<Void, Never> {
         busy = true
         message = ""
-        Task {
-            defer { busy = false }
+        return Task {
+            defer {
+                busy = false
+                resolution = nil
+            }
             do { try await action() }
-            catch { message = error.localizedDescription }
+            catch { if !Task.isCancelled { message = error.localizedDescription } }
         }
     }
 
     private func resolve() async throws {
         let result = try await model.resolveService.resolve(input: input, passcode: pwd)
+        try Task.checkCancellation()
         model.refreshHistory()
         switch result {
         case .magnet, .directHttp: handOff(result)

@@ -5,11 +5,12 @@ import XCTest
 @testable import YunXEngine
 
 /// 本地回环 HTTP 测试服务器（模拟 Range 206、忽略 Range 200、403/410 过期、上传校验）
-private final class LocalLoopbackHTTPServer: @unchecked Sendable {
+final class LocalLoopbackHTTPServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "test.loopback.http")
     private var listener: NWListener?
     private let lock = NSLock()
 
+    let lastHeaders = LockedBox<[String: String]>([:])
     var port: UInt16 = 0
     var payload: Data
     var forceRangeIgnored = false
@@ -90,6 +91,7 @@ private final class LocalLoopbackHTTPServer: @unchecked Sendable {
     }
 
     private func respond(conn: NWConnection, requestLine: String, headers: [String: String], body: Data) {
+        lastHeaders.set(headers)
         let parts = requestLine.split(separator: " ")
         let method = parts.first.map(String.init) ?? "GET"
         let path = parts.dropFirst().first.map(String.init) ?? "/"
@@ -203,10 +205,34 @@ final class LocalHttpDownloadTests: XCTestCase {
         throw CancellationError()
     }
 
+    func testSavedMediaUsesDetectedFormatAndActualCustomPath() async throws {
+        let (base, cacheDir, db, settings) = try makeTestEnv(name: "media_type")
+        defer { try? FileManager.default.removeItem(at: base) }
+        settings.sortMediaByType = true
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        let server = LocalLoopbackHTTPServer(payload: png)
+        let port = try await server.start()
+        defer { server.stop() }
+        let manager = DownloadManager(database: db, settings: settings, cacheBaseURL: cacheDir)
+        let id = try await manager.enqueue(url: "http://127.0.0.1:\(port)/image/0?wx_fmt=jpeg",
+                                           fileName: "article/cover.jpg", platform: DownloadPlatform.video)
+        let finished = try await waitForTask(db: db, id: id, targetStatus: [.completed, .failed])
+        XCTAssertEqual(finished.status, .completed, finished.errorMsg)
+        XCTAssertEqual(finished.fileName, "article/cover.png")
+        let saved = try XCTUnwrap(db.fetchTaskSummaries().first?.savedURLs.first)
+        XCTAssertEqual(saved, settings.downloadDirectoryURL.appendingPathComponent("article/cover.png").resolvingSymlinksInPath())
+        XCTAssertEqual(try Data(contentsOf: saved), png)
+    }
+
     func testChunkedRangeDownloadAndIntegrity() async throws {
         let (base, cacheDir, db, settings) = try makeTestEnv(name: "chunked")
         defer { try? FileManager.default.removeItem(at: base) }
 
+        settings.diagnosticMode = true
+        settings.fullFileSha256 = true
+        let old = DiagnosticLog.shared.isDiagnosticEnabled
+        defer { DiagnosticLog.shared.isDiagnosticEnabled = old }
+        DiagnosticLog.shared.isDiagnosticEnabled = true
         // 1.2 MB 随机数据
         var payload = Data(count: 1_200_000)
         payload.withUnsafeMutableBytes { buf in
@@ -225,6 +251,7 @@ final class LocalHttpDownloadTests: XCTestCase {
         XCTAssertEqual(finished.totalSize, Int64(payload.count))
         let diskData = try Data(contentsOf: URL(fileURLWithPath: finished.savePath))
         XCTAssertEqual(HashAndCipher.sha256Hex(diskData), expectedSha)
+        XCTAssertTrue(DiagnosticLog.shared.exportText().contains("任务 \(id) SHA-256=\(expectedSha)"))
     }
 
     func testRangeIgnoredSingleStreamFallbackAndExpiredLink() async throws {

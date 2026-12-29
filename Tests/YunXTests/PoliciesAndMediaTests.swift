@@ -140,6 +140,58 @@ final class PoliciesAndMediaTests: XCTestCase {
         XCTAssertEqual(writer.status, .completed)
     }
 
+    func testDashPreviewRelaysBothTracksAndReleasesSession() async throws {
+        let dir = try makeTempDir("preview")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let video = dir.appendingPathComponent("sample.mp4")
+        let audio = dir.appendingPathComponent("sample.m4a")
+        try await createSyntheticH264Video(at: video)
+        try await createSyntheticAACAudio(at: audio)
+        let v = LocalLoopbackHTTPServer(payload: try Data(contentsOf: video))
+        let a = LocalLoopbackHTTPServer(payload: try Data(contentsOf: audio))
+        let vPort = try await v.start()
+        defer { v.stop() }
+        let aPort = try await a.start()
+        defer { a.stop() }
+        let proxy = LocalMediaProxy()
+        defer { proxy.stop() }
+        let entry = ProxyMediaEntry(url: "http://127.0.0.1:\(vPort)/video.m4s",
+                                    headers: ["Referer": "https://video.test/"], mimeTypeHint: "video/mp4",
+                                    audioUrl: "http://127.0.0.1:\(aPort)/audio.m4s",
+                                    audioHeaders: ["Referer": "https://audio.test/"])
+        let url = try await proxy.register(entry)
+        let composition = try await DashMuxer.previewComposition(videoURL: url)
+        let videoTracks = try await composition.loadTracks(withMediaType: .video)
+        let audioTracks = try await composition.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(videoTracks.count, 1)
+        XCTAssertEqual(audioTracks.count, 1)
+        XCTAssertEqual(v.lastHeaders.get()["referer"], "https://video.test/")
+        XCTAssertEqual(a.lastHeaders.get()["referer"], "https://audio.test/")
+        proxy.unregister(url)
+        let response = try await HTTPClient.shared.get(url)
+        XCTAssertEqual(response.statusCode, 404)
+    }
+
+    func testMediaDirectoriesPreservePairsAndCustomLocation() throws {
+        let settings = SettingsStore(defaults: UserDefaults(suiteName: "YunX.test.\(UUID())")!)
+        let downloads = settings.downloadDirectoryURL
+        XCTAssertEqual(settings.downloadDirectory(for: "folder/a.png"), downloads)
+        settings.sortMediaByType = true
+        XCTAssertEqual(settings.activeDownloadDirectories.count, 4)
+        for (name, root) in [("folder/a.JPG", FileManager.SearchPathDirectory.picturesDirectory),
+                             ("video.mp4", .moviesDirectory), ("music.m4a", .musicDirectory)] {
+            let base = try XCTUnwrap(FileManager.default.urls(for: root, in: .userDomainMask).first)
+            XCTAssertEqual(settings.downloadDirectory(for: name), base.appendingPathComponent("YunX", isDirectory: true))
+        }
+        XCTAssertEqual(settings.downloadDirectory(for: "live.jpg", paired: true), downloads)
+        XCTAssertEqual(settings.downloadDirectory(for: "notes.md"), downloads)
+        let custom = try makeTempDir("custom")
+        defer { try? FileManager.default.removeItem(at: custom) }
+        settings.setDownloadDirectory(custom)
+        XCTAssertEqual(settings.activeDownloadDirectories, [custom])
+        XCTAssertEqual(settings.downloadDirectory(for: "folder/a.png"), custom)
+    }
+
     func testDashMuxerAndAudioExtractor() async throws {
         let dir = try makeTempDir("mux")
         defer { try? FileManager.default.removeItem(at: dir) }

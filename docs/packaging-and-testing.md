@@ -1,5 +1,32 @@
 # 云析 macOS 打包与测试记录
 
+## 2026 年 12 月 29 日 · 0.2.1 发布构建
+
+macOS `0.2.1`（构建号 `6`）同步至 Android [v1.3.1 发布后的第 28 个提交](https://github.com/CYQawa/YunX/compare/v1.3.1...ae85eb0) `ae85eb0`。从上次同步的 [`efed58f` 到 `ae85eb0`](https://github.com/CYQawa/YunX/compare/efed58f...ae85eb0) 共 6 个提交，其中 5 个涉及应用功能和修复，另一个更新了 Issue 模板。
+
+发布包 `YunX-0.2.1-macOS-arm64.dmg` 共 32,080,855 字节，SHA-256 为 `f1cdc90e359756e0e9dc2dc9dc82ea8bf13ed2372d2f390765b4a67e3cf460b1`。应用和辅助程序使用 Apple Development 签名，通过构建脚本的严格签名校验。DMG 未签名，未进行 Apple 公证。
+
+### 发布前的功能验证
+
+以下记录来自同日完成的本地同步构建（`0.2.0`，构建号 `5`）。调整版本号和更新检查器的默认版本后重新打包，未重复执行测试。
+
+| Android 参考 | macOS 实现与验证 |
+| --- | --- |
+| [微信公众号与媒体直链](https://github.com/CYQawa/YunX/commit/4c704dc) | 文章封面、正文、图片消息、内嵌视频和媒体直链。模拟响应覆盖去重、格式、空白页、Referer 和历史排除。使用上游单测中的一篇公开文章匿名实测，识别到标题、作者、时间及 31 条不同的原图地址，未下载图片。 |
+| [B 站多 P](https://github.com/CYQawa/YunX/commit/c674100) | 逐 P 取流，按分 P 回退到单文件。模拟部分失败、全部失败和原始页码命名。本地双路 HTTP 服务提供合成 H.264 与 AAC，验证播放器能取得两条轨道和独立请求头。 |
+| [小红书多码流](https://github.com/CYQawa/YunX/commit/01db22a) | 两种笔记页面均验证了多分辨率、多编码、同编码多档、重复地址、缺失分辨率和命名。渲染最小主窗口检查画质选择、播放与下载入口。 |
+| [媒体保存和打开](https://github.com/CYQawa/YunX/commit/6670cff) | macOS 按用户选择分到「图片」「影片」「音乐」目录，默认保留原下载目录。验证自定义目录、同名避让、实况配对和图片后缀修正。点击「打开」交给系统默认应用，保留 Finder 定位。 |
+| [蓝奏云变量读取](https://github.com/CYQawa/YunX/commit/ae85eb0) | 完整匹配变量名，读取最后一个非空值。模拟重复声明并验证下载请求使用正确的 sign。 |
+
+其他差异包括图集连续滚动、长文件名换行、结果页内嵌播放、菜单栏速度、下载时阻止自动睡眠、整文件 SHA-256 诊断，以及普通 HTTP(S) 任务可选择 Gopeed。Android 的媒体库和通知栏分别使用 macOS 用户目录、默认应用和菜单栏实现。没有自动导入 Apple「照片」。
+
+- `swift test --build-system native` 执行 70 项，全部通过。WebKit 测试期间系统输出了通讯录服务 XPC 连接警告，9 项网页登录测试均通过。
+- Go 辅助模块 `go test ./...` 编译通过，无独立 Go 测试。只读挂载镜像后指定包内辅助程序，3 项 Gopeed 集成测试通过，覆盖磁力任务、HTTP 暂停重启、并发同名下载和请求头。
+- 主程序和辅助程序均为 arm64，使用 Apple Development 签名。严格签名校验、镜像校验及挂载后应用包逐文件比对通过。未进行 Apple 公证，未发布。
+- 本地镜像 `build/YunX-0.2.0-ae85eb0-macOS-arm64.dmg` 共 32,096,054 字节，SHA-256 为 `b790329b65d693988fab230cb06d6043d112a103c6f68174c1c5f1d65e9ee73e`。
+
+本次没有使用真实登录账号验证第三方取流和下载，未在 macOS 14 真机验证睡眠行为、默认媒体应用打开或系统通知。
+
 ## 2026 年 12 月 26 日 · 0.2.0 发布构建
 
 版本 `0.2.0`，构建号 `5`。Android 参照提交为 [`efed58f`](https://github.com/CYQawa/YunX/commit/efed58f)。本次使用 macOS 27.3.1、Xcode 27.3、Swift 6.4.4 和 Go 1.27.5。

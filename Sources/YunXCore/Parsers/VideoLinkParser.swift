@@ -1,5 +1,5 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ efed58f (VideoLinkParser.kt)
+// Upstream reference: CYQawa/YunX @ ae85eb0 (VideoLinkParser.kt)
 
 import Foundation
 
@@ -45,10 +45,47 @@ public enum VideoLinkParser {
         Rule(platform: .pixiv, kind: "artwork", regex: RegexHelp.compile(#"pixiv\.net/member_illust\.php\?[^\s]*illust_id=(\d+)"#, caseInsensitive: true))
     ]
 
+    // 微信直链的查询串可能带签名，识别时读取组件，传给下载器时保留原始编码和参数顺序。
+    private static func parseWeChat(_ input: String) -> DetectedVideoLink? {
+        let url = input.replacingOccurrences(of: "&amp;", with: "&")
+        guard let parts = URLComponents(string: url), parts.user == nil, parts.password == nil,
+              let host = parts.host?.lowercased() else { return nil }
+        let path = parts.percentEncodedPath
+        func query(_ key: String) -> String {
+            parts.queryItems?.first { $0.name.lowercased() == key }?.value ?? ""
+        }
+        func link(_ kind: String, _ id: String = "") -> DetectedVideoLink {
+            DetectedVideoLink(platform: .wechatMP, kind: kind, id: id, url: url)
+        }
+        switch host {
+        case "mp.weixin.qq.com":
+            if path.range(of: #"^/s/[A-Za-z0-9_-]{6,}/?$"#, options: .regularExpression) != nil {
+                return link("article", String(path.split(separator: "/")[1]))
+            }
+            if path == "/s", !query("__biz").isEmpty {
+                // __biz 只标识公众号，同一账号的多篇文章需要按消息和篇次区分。
+                let keys = ["__biz", "mid", "idx", "sn"]
+                return link("article", HashAndCipher.sha256Hex(keys.map(query).joined(separator: "\0")))
+            }
+        case "weixin.qq.com" where path.hasPrefix("/sph/"):
+            let id = path.dropFirst(5).prefix { $0 != "/" }
+            if !id.isEmpty { return link("sph", String(id)) }
+        case "channels.weixin.qq.com" where path == "/finder-preview/pages/sph":
+            if !query("id").isEmpty { return link("sph", query("id")) }
+        case "finder.video.qq.com" where path.lowercased().contains("/stodownload"):
+            return link("direct")
+        case "mpvideo.qpic.cn", "mmbiz.qpic.cn":
+            if path.count > 1 { return link("direct") }
+        default: break
+        }
+        return nil
+    }
+
     public static func parse(_ text: String) -> DetectedVideoLink? {
         guard let url = RegexHelp.extractFirstURL(from: text, trailing: trailingChars) else {
             return nil
         }
+        if let wechat = parseWeChat(url) { return wechat }
         for rule in rules {
             guard let groups = RegexHelp.firstMatch(rule.regex, in: url) else { continue }
             let isShort = rule.kind == "short"

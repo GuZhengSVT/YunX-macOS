@@ -159,6 +159,7 @@ public final class HTTPClient: @unchecked Sendable {
         useDownloadSession: Bool = false,
         onTaskCreated: ((URLSessionTask) -> Void)? = nil
     ) async throws -> HTTPResponse {
+        try Task.checkCancellation()
         let session = allowRedirects ? (useDownloadSession ? downloadSession : apiSession) : noRedirectSession
         let start = Date()
         let activeTask = LockedBox<URLSessionTask?>(nil)

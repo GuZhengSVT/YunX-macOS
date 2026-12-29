@@ -1,5 +1,6 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
 // Platform artwork: CYQawa/YunX @ 0a651c4 (PlatformLogos.kt and res/drawable/logo_*.png).
+// logo_wechat_mp.png rendered from CYQawa/YunX @ ae85eb0 (res/drawable/logo_wechat_mp.xml).
 
 import AppKit
 import SwiftUI

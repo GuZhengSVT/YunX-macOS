@@ -268,6 +268,7 @@ final class PlatformMockTests: XCTestCase {
                 return (200, ["Content-Type": "application/octet-stream", "Content-Length": "4096"], Data())
             }
             if urlStr.contains("ajaxm.php") {
+                XCTAssertTrue(String(decoding: Self.requestBodyData(req), as: UTF8.self).contains("sign=abc_sign_val"))
                 return Self.jsonResponse([
                     "zt": 1,
                     "dom": "https://vip.d0.baidupan.com",
@@ -277,9 +278,10 @@ final class PlatformMockTests: XCTestCase {
             if urlStr.contains("fn?shareiframe=1") {
                 return Self.htmlResponse("""
                 <script>
+                var isngis = ''; var isngis = 'abc_sign_val'; var isngis = '';
                 $.ajax({
                   url: '/ajaxm.php?file=9988',
-                  data: { 'action':'downprocess','signs':'ajaxdata','sign':'abc_sign_val','ves':1 }
+                  data: { 'action':'downprocess','signs':'ajaxdata','sign':isngis,'ves':1 }
                 });
                 </script>
                 """)
@@ -1233,5 +1235,212 @@ extension PlatformMockTests {
         XCTAssertEqual(files.count, 1)
         XCTAssertEqual(try Data(contentsOf: files[0]), Data(repeating: 3, count: block) + Data(repeating: 9, count: 9))
         XCTAssertEqual(requests.get(), ["bytes=0-\(block - 1)", "bytes=\(block)-\(total - 1)", "bytes=\(block)-\(total - 1)"])
+    }
+}
+
+// Upstream cases: CYQawa/YunX @ ae85eb0 (VideoLinkParserWechatTest, WechatMpParserTest, LanzouJsVarTest).
+extension PlatformMockTests {
+    func testWeChatRoutingAndDirectMediaPrivacy() async throws {
+        let env = try makeEnv()
+        XCTAssertEqual(Set(env.service.videoAdapters.keys), Set(VideoPlatform.allCases))
+        XCTAssertFalse(VideoPlatform.wechatMP.needsLogin)
+        XCTAssertEqual(VideoLinkParser.parse("文章 https://mp.weixin.qq.com/s/RVRo0sOLJMMc56NB4_c-gQ。")?.id, "RVRo0sOLJMMc56NB4_c-gQ")
+        XCTAssertNil(VideoLinkParser.parse("https://example.com/mp.weixin.qq.com/s/123456"))
+        XCTAssertNil(VideoLinkParser.parse("https://fake-mmbiz.qpic.cn/test"))
+        let link = "https://mp.weixin.qq.com/s?__biz=abc==&mid=123&idx=1&sn=abc"
+        let article = try XCTUnwrap(ResolveHistoryRecord.make(link: link))
+        XCTAssertEqual(article.platform, "WECHAT_MP")
+        let forwarded = try XCTUnwrap(ResolveHistoryRecord.make(link: link + "&pass_ticket=x&key=y&uin=123#wechat_redirect"))
+        XCTAssertEqual(forwarded.id, article.id)
+        XCTAssertEqual(forwarded.link, article.link)
+        XCTAssertEqual(article.id, ResolveHistoryRecord.resourceID(for: link + "&scene=25"))
+        XCTAssertNotEqual(article.id, ResolveHistoryRecord.resourceID(for: link.replacingOccurrences(of: "idx=1", with: "idx=2")))
+
+        PlatformMockURLProtocol.setHandler { _ in
+            XCTFail("直链或视频号分享页不应访问网络")
+            throw URLError(.badURL)
+        }
+        for url in ["https://weixin.qq.com/sph/AbCdEf123456", "https://channels.weixin.qq.com/finder-preview/pages/sph?id=AbCdEf123456"] {
+            XCTAssertEqual(VideoLinkParser.parse(url)?.id, "AbCdEf123456")
+            do {
+                _ = try await env.service.resolve(input: url)
+                XCTFail("视频号分享页不应返回封面")
+            } catch let error as VideoParseError {
+                XCTAssertEqual(error.kind, .unsupported)
+                XCTAssertTrue(error.message.contains("直链"))
+            }
+        }
+        let finder = "https://finder.video.qq.com/251/20302/stodownload?encfilekey=a%2Bb&amp;token=xyz&amp;sign=%2Fabc+def"
+        for (url, ext) in [(finder, "mp4"), ("https://mpvideo.qpic.cn/a/1", "mp4"),
+                           ("https://mmbiz.qpic.cn/sz_mmbiz_png/abc/0?wx_fmt=png", "png")] {
+            guard case .video(let result) = try await env.service.resolve(input: url) else { return XCTFail() }
+            let media = try XCTUnwrap(result.medias.first)
+            XCTAssertTrue(media.fileName.hasSuffix(".\(ext)"))
+            XCTAssertEqual(media.url, url.replacingOccurrences(of: "&amp;", with: "&"))
+            XCTAssertEqual(media.headers["Referer"], url == finder ? "https://channels.weixin.qq.com/" : "https://mp.weixin.qq.com/")
+            XCTAssertNil(media.headers["Cookie"])
+            XCTAssertNil(ResolveHistoryRecord.make(link: url))
+        }
+        XCTAssertTrue(try env.db.fetchHistory().isEmpty)
+    }
+
+    func testWeChatArticleCoversImagesAndEmbeddedVideo() async throws {
+        let env = try makeEnv()
+        PlatformMockURLProtocol.setHandler { request in
+            XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+            XCTAssertTrue(request.value(forHTTPHeaderField: "User-Agent")?.contains("Mobile") == true)
+            return Self.htmlResponse("""
+            <script>
+            var msg_title = '示例 &amp; 文章'; var nickname = "作者"; var ct = '1780000000';
+            var msg_cdn_url = "https://mmbiz.qpic.cn/wide/640?wx_fmt=jpeg";
+            window.cgiDataNew = {cdn_url_235_1: '', cdn_url_1_1: 'https://mmbiz.qpic.cn/square/0?wx_fmt=gif',
+                picture_page_info_list: [{cdn_url: 'https://mmbiz.qpic.cn/ignored/0'}] };
+            </script>
+            <div id="js_content"><img data-src="'.concat(r,'"/>
+            <img data-src="http://mmbiz.qpic.cn/body/750?wx_fmt=png&amp;x=1" />
+            <img data-src="https://mmbiz.qpic.cn/body/0?wx_fmt=png&amp;x=1" />
+            <img data-src='https://mmbiz.qpic.cn/wide/0?wx_fmt=jpeg'/>
+            <video src="https://mpvideo.qpic.cn/movie?one=1&amp;two=2"></video>
+            </div>
+            """)
+        }
+        let url = "https://mp.weixin.qq.com/s/RVRo0sOLJMMc56NB4_c-gQ"
+        guard case .video(let result) = try await env.service.resolve(input: url) else { return XCTFail() }
+        XCTAssertEqual(result.title, "示例 & 文章")
+        XCTAssertEqual(result.author, "作者")
+        XCTAssertEqual(result.timestampSeconds, 1780000000)
+        XCTAssertEqual(result.medias.map(\.url), [
+            "https://mmbiz.qpic.cn/wide/0?wx_fmt=jpeg", "https://mmbiz.qpic.cn/square/0?wx_fmt=gif",
+            "https://mmbiz.qpic.cn/body/0?wx_fmt=png&x=1", "https://mpvideo.qpic.cn/movie?one=1&two=2"
+        ])
+        XCTAssertEqual(result.medias.map { ($0.fileName as NSString).pathExtension }, ["jpg", "gif", "png", "mp4"])
+        XCTAssertEqual(result.medias.last?.kind, .video)
+        XCTAssertTrue(MediaNaming.folderName(for: result).hasPrefix("wx_"))
+        XCTAssertEqual(try env.db.fetchHistory().map(\.link), [url])
+    }
+
+    func testWeChatPictureMessageFallbackAndEmptyPage() async throws {
+        let env = try makeEnv()
+        let html = LockedBox("""
+        <script>window.cgiDataNew = { picture_page_info_list: [
+          {cdn_url: 'https://mmbiz.qpic.cn/one/1080?wx_fmt=webp'}, {cdn_url: 'https://mmbiz.qpic.cn/two/0'}
+        ], watermark_info: {cdn_url: 'https://mmbiz.qpic.cn/WATERMARKED/0'} };</script>
+        """)
+        PlatformMockURLProtocol.setHandler { _ in Self.htmlResponse(html.get()) }
+        let url = "https://mp.weixin.qq.com/s?__biz=abc==&mid=123&idx=1&sn=abc"
+        guard case .video(let gallery) = try await env.service.resolve(input: url) else { return XCTFail() }
+        XCTAssertTrue(gallery.isImageNote)
+        XCTAssertEqual(gallery.medias.map(\.url), ["https://mmbiz.qpic.cn/one/0?wx_fmt=webp", "https://mmbiz.qpic.cn/two/0"])
+        html.set(#"<meta property="og:title" content="备用标题"><img src="https://mmbiz.qpic.cn/fallback/640?wx_fmt=jpeg">"#)
+        guard case .video(let fallback) = try await env.service.resolve(input: url) else { return XCTFail() }
+        XCTAssertEqual(fallback.title, "备用标题")
+        XCTAssertEqual(fallback.medias.first?.url, "https://mmbiz.qpic.cn/fallback/0?wx_fmt=jpeg")
+        html.set("<html>纯文字</html>")
+        do {
+            _ = try await env.service.resolve(input: url)
+            XCTFail("纯文字文章不应产生下载项")
+        } catch let error as VideoParseError { XCTAssertEqual(error.kind, .unsupported) }
+    }
+
+    func testLanzouLastNonEmptyVariable() throws {
+        let adapter = try makeEnv().service.lanzouAdapter
+        let html = "var isngis=''; let isngis='v1'; isngis=\"v2\"; isngis=''; var postsign='c'; $sign='secret';"
+        XCTAssertEqual(adapter.jsVar(in: html, name: "isngis"), "v2")
+        XCTAssertNil(adapter.jsVar(in: html, name: "sign"))
+        XCTAssertEqual(adapter.jsVar(in: html, name: "$sign"), "secret")
+        XCTAssertNil(adapter.jsVar(in: "var sign='';", name: "sign"))
+        XCTAssertEqual(adapter.jsVar(in: "var wp_sign='abc123';", name: "wp_sign"), "abc123")
+    }
+}
+
+extension PlatformMockTests {
+    func testBilibiliPartsKeepOriginalNumbersAndFallbackPerPart() async throws {
+        let env = try makeEnv()
+        _ = try env.accountStore.saveVideoAccount(platform: .bilibili, cookie: "SESSDATA=test", nickname: "测试")
+        let requests = LockedBox<[String]>([])
+        PlatformMockURLProtocol.setHandler { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("view") {
+                return Self.jsonResponse(["code": 0, "data": ["bvid": "BV1xx411c7mD", "title": "演示", "cid": 999, "pages": [
+                    ["cid": 10, "page": 1, "part": "序/章"], ["cid": 20, "page": 2],
+                    ["cid": "30", "part": "第三节"], ["cid": 0]
+                ]]])
+            }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+            let cid = try XCTUnwrap(query?.first { $0.name == "cid" }?.value)
+            let dash = query?.contains { $0.name == "fnval" && $0.value == "4048" } == true
+            requests.withLock { $0.append(cid + (dash ? "dash" : "file")) }
+            if cid == "10" && dash {
+                return Self.jsonResponse(["code": 0, "data": ["dash": [
+                    "video": [["id": 80, "baseUrl": "http://cdn.test/video.m4s"]],
+                    "audio": [["id": 30280, "base_url": "https://cdn.test/audio.m4s"]]
+                ]]])
+            }
+            if cid == "30" && !dash {
+                return Self.jsonResponse(["code": 0, "data": ["quality": 64, "durl": [["url": "https://cdn.test/3.mp4"]]]])
+            }
+            return Self.jsonResponse(["code": -1, "message": "不可播放"])
+        }
+        guard case .video(let result) = try await env.service.resolve(input: "https://www.bilibili.com/zh-Hant/video/av77?p=3") else { return XCTFail() }
+        XCTAssertEqual(requests.get(), ["10dash", "20dash", "20file", "30dash", "30file"])
+        XCTAssertEqual(result.medias.map(\.fileName), ["演示_P1_序_章.mp4", "演示_P3_第三节.mp4"])
+        XCTAssertEqual(result.medias.map(\.audioUrl), ["https://cdn.test/audio.m4s", ""])
+        XCTAssertEqual(result.medias.map(\.quality), ["DASH 1080P", "720P"])
+        XCTAssertEqual(result.medias.first?.audioHeaders["Cookie"], "SESSDATA=test")
+        XCTAssertTrue(result.notice?.contains("P2") == true)
+        XCTAssertTrue(MediaNaming.detailed(result: result).medias.last?.fileName.contains("_P3_第三节") == true)
+        XCTAssertEqual(try env.db.fetchHistory().first?.link, "https://www.bilibili.com/video/BV1xx411c7mD")
+    }
+
+    func testBilibiliAllPartsFailedKeepsFirstReason() async throws {
+        let env = try makeEnv()
+        PlatformMockURLProtocol.setHandler { request in
+            if request.url?.path.hasSuffix("view") == true {
+                return Self.jsonResponse(["code": 0, "data": ["bvid": "BV1xx411c7mD", "pages": [["cid": 22], ["cid": 23]]]])
+            }
+            let query = request.url?.query ?? ""
+            XCTAssertTrue(query.contains("fnval=1&"))
+            return Self.jsonResponse(["code": -1, "message": query.contains("cid=22") ? "首个错误" : "后续错误"])
+        }
+        do {
+            _ = try await env.service.resolve(input: "https://www.bilibili.com/video/BV1xx411c7mD")
+            XCTFail()
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "首个错误")
+        }
+        XCTAssertTrue(try env.db.fetchHistory().isEmpty)
+    }
+
+    func testXhsAllStreamQualitiesInExploreAndDiscovery() async throws {
+        let env = try makeEnv()
+        let discovery = LockedBox(false)
+        PlatformMockURLProtocol.setHandler { request in
+            let note = """
+            {"title":"作品","video":{"media":{"stream":{
+             "h265":[{"masterUrl":"http://v.test/a","height":720},{"masterUrl":"https://v.test/b","height":1080}],
+             "h264":[{"master_url":"https://v.test/c","height":"1080"},{"masterUrl":"https://v.test/a","height":720},
+                     {"masterUrl":"https://v.test/d","height":1080}],
+             "av1":[{"masterUrl":""},{"masterUrl":"https://v.test/e","height":9000}],
+             "h266":[{"masterUrl":"https://v.test/f","height":2160}]
+            }}}}
+            """
+            if request.url?.path.contains("explore") == true {
+                if discovery.get() { return Self.htmlResponse("<html></html>") }
+                return Self.htmlResponse("<script>window.__INITIAL_STATE__={\"note\":{\"noteDetailMap\":{\"1234567890\":{\"note\":\(note)}}}};</script>")
+            }
+            return Self.htmlResponse("<script>window.__INITIAL_STATE__={\"noteData\":{\"data\":{\"noteData\":\(note)}}};</script>")
+        }
+        for fallback in [false, true] {
+            discovery.set(fallback)
+            guard case .video(let result) = try await env.service.resolve(input: "https://www.xiaohongshu.com/explore/1234567890") else { return XCTFail() }
+            XCTAssertTrue(result.hasQualityOptions)
+            XCTAssertEqual(result.medias.map(\.quality), ["2160P", "1080P · H.265", "1080P · H.264", "1080P · H.264 (2)", "720P", "AV1"])
+            XCTAssertEqual(result.medias.first?.fileName, "作品.mp4")
+            XCTAssertEqual(result.medias.first?.url, "https://v.test/f")
+            XCTAssertEqual(result.medias[1].fileName, "作品_1080P_H265.mp4")
+            XCTAssertEqual(Set(result.medias.map(\.fileName)).count, 6)
+            XCTAssertEqual(Set(MediaNaming.detailed(result: result).medias.map(\.fileName)).count, 6)
+            XCTAssertEqual(try env.db.fetchHistory().first?.detail, "1 个视频 · 6 种画质")
+        }
     }
 }

@@ -45,6 +45,8 @@ public struct ResolveHistoryRecord: Identifiable, Equatable, Sendable {
     private static func resource(for link: String) -> (id: String, source: Source, platform: String)? {
         let source: Source, platform: String, key: String
         if let video = VideoLinkParser.parse(link) {
+            // 微信媒体直链包含短期签名，不能作为可重开的作品页保存。
+            if video.platform == .wechatMP && video.kind != "article" { return nil }
             source = .video
             platform = video.platform.rawValue
             key = video.id.isEmpty ? video.url : "\(video.kind):\(video.id)"
@@ -85,6 +87,14 @@ public struct ResolveHistoryRecord: Identifiable, Equatable, Sendable {
               var parts = URLComponents(string: url), parts.host != nil else { return nil }
         parts.user = nil
         parts.password = nil
+        // 微信转发链接可能附带阅读者参数、临时凭据与追踪字段，只存重开文章所需的参数。
+        if parts.host?.lowercased() == "mp.weixin.qq.com", let video = VideoLinkParser.parse(url) {
+            guard video.kind == "article" else { return nil }
+            let keys = ["__biz", "mid", "idx", "sn", "chksm"]
+            let articleQuery = parts.queryItems?.filter { keys.contains($0.name.lowercased()) } ?? []
+            parts.queryItems = parts.path == "/s" && !articleQuery.isEmpty ? articleQuery : nil
+            parts.fragment = nil
+        }
         let privateKeys = ["token", "access_token", "authorization", "cookie", "stoken", "bduss", "sign", "signature"]
         if let query = parts.queryItems, query.contains(where: { privateKeys.contains($0.name.lowercased()) }) {
             let filtered = query.filter { !privateKeys.contains($0.name.lowercased()) }
@@ -103,7 +113,7 @@ public struct ResolveHistoryRecord: Identifiable, Equatable, Sendable {
         let uid = result.authorId.trimmingCharacters(in: .whitespacesAndNewlines)
         let author = [name, uid.isEmpty ? "" : "@\(uid)"].filter { !$0.isEmpty }.joined(separator: " ")
         let kinds: [(VideoMediaKind, String)] = [(.video, "个视频"), (.image, "张图片"), (.audio, "个音频")]
-        let detail = kinds.compactMap { kind, label -> String? in
+        let detail = result.hasQualityOptions ? "1 个视频 · \(result.medias.count) 种画质" : kinds.compactMap { kind, label -> String? in
             let count = result.medias.filter { $0.kind == kind }.count
             return count > 0 ? "\(count) \(label)" : nil
         }.joined(separator: " · ")

@@ -82,9 +82,15 @@ public struct YunXMacApp: App {
             }
         }
 
-        MenuBarExtra("云析快捷解析", systemImage: "icloud.and.arrow.down", isInserted: $quickResolveMenu) {
+        MenuBarExtra(isInserted: $quickResolveMenu) {
             QuickResolveView(model: model)
                 .preferredColorScheme(preferredScheme)
+        } label: {
+            let speed = model.menuDownloadSpeed
+            HStack(spacing: 4) {
+                Image(systemName: "icloud.and.arrow.down").accessibilityLabel("云析快捷解析")
+                if !speed.isEmpty { Text(speed).monospacedDigit() }
+            }
         }
         .menuBarExtraStyle(.window)
 

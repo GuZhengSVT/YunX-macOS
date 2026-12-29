@@ -64,15 +64,17 @@ public struct AsyncAuthImage: View {
     public let headers: [String: String]
     public let cornerRadius: CGFloat
     public let placeholderSymbol: String
+    public let fit: Bool
 
     @State private var image: NSImage?
     @State private var failed = false
 
-    public init(url: String, headers: [String: String] = [:], cornerRadius: CGFloat = 8, placeholderSymbol: String = "photo") {
+    public init(url: String, headers: [String: String] = [:], cornerRadius: CGFloat = 8, placeholderSymbol: String = "photo", fit: Bool = false) {
         self.url = url
         self.headers = headers
         self.cornerRadius = cornerRadius
         self.placeholderSymbol = placeholderSymbol
+        self.fit = fit
     }
 
     public var body: some View {
@@ -82,7 +84,7 @@ public struct AsyncAuthImage: View {
             if let image {
                 Image(nsImage: image)
                     .resizable()
-                    .scaledToFill()
+                    .aspectRatio(contentMode: fit ? .fit : .fill)
                     .clipped()
             } else if failed {
                 Image(systemName: "photo.badge.exclamationmark")
@@ -99,6 +101,8 @@ public struct AsyncAuthImage: View {
     }
 
     private func load() async {
+        image = nil
+        failed = false
         let httpsUrl = PlatformHelpers.ensureHttps(url)
         guard !httpsUrl.isEmpty, let u = URL(string: httpsUrl) else {
             failed = true
@@ -114,6 +118,7 @@ public struct AsyncAuthImage: View {
         }
         do {
             let resp = try await HTTPClient.shared.get(u, headers: hdrs)
+            guard !Task.isCancelled else { return }
             guard resp.isSuccessful, let nsImg = NSImage(data: resp.data) else {
                 failed = true
                 return
@@ -121,7 +126,7 @@ public struct AsyncAuthImage: View {
             ImageMemoryCache.shared.set(nsImg, for: httpsUrl)
             image = nsImg
         } catch {
-            failed = true
+            if !Task.isCancelled { failed = true }
         }
     }
 }
@@ -140,7 +145,8 @@ public struct DownloadLinkSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(prompt.file.fname)
                         .font(.headline)
-                        .lineLimit(1)
+                        .lineLimit(model.fileNameLines)
+                        .help(prompt.file.fname)
                     Text(prompt.link.size > 0 ? FormattingHelpers.formatBytes(prompt.link.size) : "大小未知")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)

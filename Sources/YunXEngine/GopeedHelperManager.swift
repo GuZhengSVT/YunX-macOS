@@ -3,11 +3,11 @@
 import Foundation
 import YunXCore
 
-/// 管理随包携带的独立 Go 磁力辅助进程 `YunXGopeedHelper`（基于 Gopeed v2.0.0 GPL-3.0）
+/// 管理随包携带的独立 Go 下载辅助进程 `YunXGopeedHelper`（基于 Gopeed v2.0.0 GPL-3.0）
 /// - 通过 127.0.0.1 随机空闲端口通信，强制每实例随机 `X-Api-Token`
 /// - 保持标准输入管道开启，主应用异常退出时 helper 立即收到 EOF 并安全关闭
 /// - 每次启动自动通过 REST 写入 `maxRunning` 与 `BT 不做种`（`seedTime=1`, 非 0）
-public final class GopeedHelperManager: MagnetEngineBridge, @unchecked Sendable {
+public final class GopeedHelperManager: HTTPDownloadEngineBridge, @unchecked Sendable {
     public static let shared = GopeedHelperManager()
 
     private struct State {
@@ -22,6 +22,20 @@ public final class GopeedHelperManager: MagnetEngineBridge, @unchecked Sendable 
         var versionCache: String = ""
     }
 
+    // 一次批量入队只启动一个进程，避免并发打开同一个 BoltDB。
+    private actor Startup {
+        private var pending: Task<Void, Error>?
+
+        func run(_ operation: @escaping @Sendable () async throws -> Void) async throws {
+            if let pending { return try await pending.value }
+            let task = Task { try await operation() }
+            pending = task
+            defer { pending = nil }
+            try await task.value
+        }
+    }
+
+    private let startup = Startup()
     private let state = LockedBox(State())
     private let httpClient: HTTPClient
     private let explicitBinaryURL: URL?
@@ -99,10 +113,18 @@ public final class GopeedHelperManager: MagnetEngineBridge, @unchecked Sendable 
     }
 
     public func startIfNeeded(downloadDir: URL, maxRunning: Int) async throws {
-        if isRunning {
-            await updateDownloadDirectoryAndMaxRunning(downloadDir: downloadDir, maxRunning: maxRunning)
-            return
+        try await startup.run { [self] in
+            if isRunning {
+                if state.withLock({ $0.downloadDir != downloadDir || $0.maxRunning != maxRunning }) {
+                    try await applyRuntimeConfig(downloadDir: downloadDir, maxRunning: maxRunning)
+                }
+                return
+            }
+            try await launch(downloadDir: downloadDir, maxRunning: maxRunning)
         }
+    }
+
+    private func launch(downloadDir: URL, maxRunning: Int) async throws {
 
         guard let binURL = resolveBinaryURL() else {
             throw YunXError.unsupported("未找到磁力引擎辅助程序 YunXGopeedHelper")
@@ -138,6 +160,13 @@ public final class GopeedHelperManager: MagnetEngineBridge, @unchecked Sendable 
         proc.standardError = stderrPipe
 
         try proc.run()
+        var ready = false
+        defer {
+            if !ready {
+                try? stdinPipe.fileHandleForWriting.close()
+                if proc.isRunning { proc.terminate() }
+            }
+        }
 
         // 异步读取握手首行 {"port": N}（上限 15 秒）
         let port: Int = try await withThrowingTaskGroup(of: Int.self) { group in
@@ -169,6 +198,7 @@ public final class GopeedHelperManager: MagnetEngineBridge, @unchecked Sendable 
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: 15_000_000_000)
+                if proc.isRunning { proc.terminate() }
                 throw YunXError.network("启动 YunXGopeedHelper 超时")
             }
             guard let first = try await group.next() else {
@@ -211,6 +241,7 @@ public final class GopeedHelperManager: MagnetEngineBridge, @unchecked Sendable 
         }
 
         try await applyRuntimeConfig(downloadDir: downloadDir, maxRunning: clampedMax)
+        ready = true
     }
 
     public func stop() {
@@ -252,6 +283,10 @@ public final class GopeedHelperManager: MagnetEngineBridge, @unchecked Sendable 
         protocols["bt"] = bt
         cfg["protocolConfig"] = protocols
         _ = try await invoke(method: "PUT", path: "/api/v1/config", jsonBody: cfg)
+        state.withLock {
+            $0.downloadDir = downloadDir
+            $0.maxRunning = maxRunning
+        }
     }
 
     public func updateDownloadDirectoryAndMaxRunning(downloadDir: URL, maxRunning: Int) async {
@@ -303,11 +338,14 @@ public final class GopeedHelperManager: MagnetEngineBridge, @unchecked Sendable 
     }
 
     public func createTask(url: String, saveDir: URL, name: String) async throws -> String {
+        try await createTask(url: url, saveDir: saveDir, name: name, headers: [:], connections: 0)
+    }
+
+    public func createTask(url: String, saveDir: URL, name: String, headers: [String: String], connections: Int) async throws -> String {
         var reqObj: [String: Any] = ["url": url]
-        if url.lowercased().hasPrefix("http") {
-            reqObj["extra"] = ["header": [String: String]()]
-        }
+        if !headers.isEmpty { reqObj["extra"] = ["header": headers] }
         var optsObj: [String: Any] = ["path": saveDir.path]
+        if connections > 0 { optsObj["extra"] = ["connections": connections] }
         if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             optsObj["name"] = name
         }

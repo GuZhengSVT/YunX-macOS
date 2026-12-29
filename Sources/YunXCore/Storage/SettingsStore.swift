@@ -41,14 +41,45 @@ public final class SettingsStore: @unchecked Sendable {
         return downloads.appendingPathComponent("YunX", isDirectory: true)
     }
 
+    private var customDirectory: URL? {
+        let path = defaults.string(forKey: "download_dir_path")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
+    }
+
     public var downloadDirectoryURL: URL {
-        lock.lock()
-        let customPath = defaults.string(forKey: "download_dir_path")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        lock.unlock()
-        if !customPath.isEmpty {
-            return URL(fileURLWithPath: customPath, isDirectory: true)
+        customDirectory ?? Self.defaultDownloadDirectoryURL()
+    }
+
+    public var sortMediaByType: Bool {
+        get { defaults.bool(forKey: "sort_media_by_type") }
+        set { defaults.set(newValue, forKey: "sort_media_by_type") }
+    }
+
+    public var usesCustomDirectory: Bool { customDirectory != nil }
+
+    private func mediaDirectory(_ kind: PreviewKind) -> URL? {
+        let folder: FileManager.SearchPathDirectory
+        switch kind {
+        case .image: folder = .picturesDirectory
+        case .video: folder = .moviesDirectory
+        case .audio: folder = .musicDirectory
+        case .text: return nil
         }
-        return Self.defaultDownloadDirectoryURL()
+        return FileManager.default.urls(for: folder, in: .userDomainMask).first?
+            .appendingPathComponent("YunX", isDirectory: true)
+    }
+
+    public func downloadDirectory(for name: String, paired: Bool = false) -> URL {
+        if let customDirectory { return customDirectory }
+        guard sortMediaByType, !paired, let kind = PreviewTypes.kind(of: name),
+              let folder = mediaDirectory(kind) else { return Self.defaultDownloadDirectoryURL() }
+        return folder
+    }
+
+    public var activeDownloadDirectories: [URL] {
+        if let customDirectory { return [customDirectory] }
+        let media: [PreviewKind] = [.image, .video, .audio]
+        return [Self.defaultDownloadDirectoryURL()] + (sortMediaByType ? media.compactMap(mediaDirectory) : [])
     }
 
     public func setDownloadDirectory(_ url: URL?, bookmarkData: Data? = nil) {
@@ -63,6 +94,11 @@ public final class SettingsStore: @unchecked Sendable {
             defaults.removeObject(forKey: "download_dir_path")
             defaults.removeObject(forKey: "download_dir_bookmark")
         }
+    }
+
+    public var gopeedHTTPEnabled: Bool {
+        get { defaults.bool(forKey: "gopeed_http") }
+        set { defaults.set(newValue, forKey: "gopeed_http") }
     }
 
     public var defaultDownloadThreads: Int {
@@ -139,9 +175,29 @@ public final class SettingsStore: @unchecked Sendable {
         set { defaults.set(newValue, forKey: "media_naming_detailed") }
     }
 
+    public var videoImageInfiniteScroll: Bool {
+        get { defaults.object(forKey: "video_image_infinite_scroll") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "video_image_infinite_scroll") }
+    }
+
+    public var fileNameMultiLine: Bool {
+        get { defaults.bool(forKey: "file_name_multi_line") }
+        set { defaults.set(newValue, forKey: "file_name_multi_line") }
+    }
+
     public var cloudThumbnails: Bool {
         get { defaults.object(forKey: "cloud_thumbnails") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "cloud_thumbnails") }
+    }
+
+    public var keepDownloadWhenLocked: Bool {
+        get { defaults.bool(forKey: "keep_download_when_locked") }
+        set { defaults.set(newValue, forKey: "keep_download_when_locked") }
+    }
+
+    public var showMenuDownloadSpeed: Bool {
+        get { defaults.object(forKey: "show_menu_download_speed") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "show_menu_download_speed") }
     }
 
     public var downloadNotificationsEnabled: Bool {
@@ -278,6 +334,11 @@ public final class SettingsStore: @unchecked Sendable {
     public var baiduLimitHintDismissed: Bool {
         get { defaults.object(forKey: "baidu_limit_hint_dismissed") as? Bool ?? false }
         set { defaults.set(newValue, forKey: "baidu_limit_hint_dismissed") }
+    }
+
+    public var fullFileSha256: Bool {
+        get { defaults.bool(forKey: "full_file_sha256") }
+        set { defaults.set(newValue, forKey: "full_file_sha256") }
     }
 
     public var diagnosticMode: Bool {

@@ -58,7 +58,11 @@ public enum MediaNaming {
             if !titlePart.isEmpty { segments.append(titlePart) }
             if !timePart.isEmpty { segments.append(timePart) }
             segments.append(kindTag(media))
-            segments.append(seq)
+            // 无论采用哪种命名策略，跳过失败分 P 后都保留原始页码。
+            segments.append(media.partLabel.isEmpty ? seq : media.partLabel)
+            if result.hasQualityOptions {
+                segments.append(media.quality.replacingOccurrences(of: " · ", with: "_").replacingOccurrences(of: ".", with: ""))
+            }
             let fileName = segments.joined(separator: "_") + ".\(ext)"
             return media.withFileName(fileName)
         }

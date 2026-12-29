@@ -76,7 +76,7 @@ public extension CloudDriveAdapter {
     }
 }
 
-/// 7 家视频与图集平台统一适配器
+/// 视频与图集平台统一适配器
 public protocol VideoPlatformAdapter: Sendable {
     var platform: VideoPlatform { get }
     func parse(link: DetectedVideoLink, cookie: String) async throws -> VideoParseResult

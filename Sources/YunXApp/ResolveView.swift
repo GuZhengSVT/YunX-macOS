@@ -39,7 +39,7 @@ public struct ResolveView: View {
                             Label("解析历史", systemImage: "clock.arrow.circlepath")
                         }
                     }
-                    Text("支持 10 家网盘分享与口令、7 家视频与图集（含实况图 / B 站 DASH）、GitHub 仓库与发行版、HTTP(S)/HLS 及磁力链接")
+                    Text("支持 \(CloudPlatform.allCases.count) 家网盘分享与口令、\(VideoPlatform.allCases.count) 家视频与图集平台（含微信公众号、B 站多 P）、GitHub 仓库与发行版、HTTP(S)/HLS 及磁力链接")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -78,7 +78,10 @@ public struct ResolveView: View {
 
                         Spacer()
 
-                        if !model.linkInput.isEmpty {
+                        if model.isResolving {
+                            Button("取消解析") { model.cancelResolve() }
+                                .keyboardShortcut(.cancelAction)
+                        } else if !model.linkInput.isEmpty {
                             Button("清空") {
                                 model.linkInput = ""
                                 model.passcodeInput = ""

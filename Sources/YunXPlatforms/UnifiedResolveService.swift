@@ -89,7 +89,8 @@ public final class UnifiedResolveService: RemoteTempCleaner, @unchecked Sendable
             AcFunAdapter(httpClient: httpClient),
             BilibiliAdapter(httpClient: httpClient),
             XiaohongshuAdapter(httpClient: httpClient),
-            PixivAdapter(httpClient: httpClient)
+            PixivAdapter(httpClient: httpClient),
+            WeChatMPAdapter(httpClient: httpClient)
         ]
         var vMap = [VideoPlatform: VideoPlatformAdapter]()
         for adapter in videos { vMap[adapter.platform] = adapter }

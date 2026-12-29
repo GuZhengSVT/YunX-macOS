@@ -33,6 +33,8 @@ private struct DownloadSettingsTab: View {
     @ObservedObject var model: AppModel
 
     @State private var downloadDirPath: String = ""
+    @State private var sortMediaByType = false
+    @State private var gopeedHTTP = false
     @State private var maxConcurrent: Int = 3
     @State private var retryCount: Int = 3
     @State private var speedLimitMB: Int = 0
@@ -49,7 +51,7 @@ private struct DownloadSettingsTab: View {
 
     var body: some View {
         Form {
-            Section("保存路径与磁力引擎") {
+            Section("保存路径与下载引擎") {
                 HStack {
                     Text(downloadDirPath)
                         .font(.caption)
@@ -71,7 +73,21 @@ private struct DownloadSettingsTab: View {
                     }
                 }
 
-                LabeledContent("Gopeed 磁力辅助引擎") {
+                Toggle("按类型存入图片、影片、音乐目录下的 YunX 文件夹", isOn: $sortMediaByType)
+                    .disabled(model.settings.usesCustomDirectory)
+                    .onChange(of: sortMediaByType) { _, value in model.settings.sortMediaByType = value }
+                Text("自定义目录优先。配对实况图始终保存在同一下载目录。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("普通 HTTP(S) 直链", selection: $gopeedHTTP) {
+                    Text("内置下载器").tag(false)
+                    Text("Gopeed").tag(true)
+                }
+                .onChange(of: gopeedHTTP) { _, value in model.settings.gopeedHTTPEnabled = value }
+                if gopeedHTTP {
+                    Text("新建普通直链任务优先使用 Gopeed。需凭据、限速、代理、多源、镜像回退、HLS、合轨或百度 P2P 的任务使用内置下载器。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                LabeledContent("Gopeed 辅助引擎") {
                     if let helperURL = GopeedHelperManager.shared.resolveBinaryURL() {
                         Label("已就绪 (\(helperURL.lastPathComponent))", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
@@ -194,6 +210,8 @@ private struct DownloadSettingsTab: View {
 
     private func load() {
         downloadDirPath = model.settings.downloadDirectoryURL.path
+        sortMediaByType = model.settings.sortMediaByType
+        gopeedHTTP = model.settings.gopeedHTTPEnabled
         maxConcurrent = model.settings.maxConcurrentDownloads
         retryCount = model.settings.downloadRetryCount
         let bps = model.settings.downloadSpeedLimitBps
@@ -303,8 +321,16 @@ private struct BehaviorSettingsTab: View {
                 }
             }
 
+            Section("文件与图集") {
+                Toggle("图集连续滚动（关闭后每页显示 10 张）", isOn: $model.videoImageInfiniteScroll)
+                Toggle("长文件名自动换行（最多 3 行）", isOn: $model.fileNameMultiLine)
+            }
+
             Section("便利性与更新选项") {
                 Toggle("在菜单栏显示快捷解析", isOn: $quickResolveMenu)
+                Toggle("在菜单栏显示实时下载总速度", isOn: $model.showMenuDownloadSpeed)
+                    .disabled(!quickResolveMenu)
+                Toggle("下载时阻止 Mac 自动睡眠（屏幕可正常关闭）", isOn: $model.keepDownloadWhenLocked)
                 Toggle("后台下载完成或失败时通知我", isOn: Binding(
                     get: { model.notificationsEnabled },
                     set: { enabled in Task { await model.setDownloadNotifications(enabled) } }
@@ -345,6 +371,7 @@ private struct DiagnosticsAndAboutTab: View {
     @ObservedObject var model: AppModel
 
     @State private var diagnosticEnabled = false
+    @State private var fullFileSha256 = false
     @State private var entryCount = 0
 
     var body: some View {
@@ -355,6 +382,9 @@ private struct DiagnosticsAndAboutTab: View {
                         model.settings.diagnosticMode = v
                         DiagnosticLog.shared.isDiagnosticEnabled = v
                     }
+                Toggle("合并下载分片时在诊断日志记录整文件 SHA-256", isOn: $fullFileSha256)
+                    .disabled(!diagnosticEnabled)
+                    .onChange(of: fullFileSha256) { _, value in model.settings.fullFileSha256 = value }
                 LabeledContent("当前环形日志条目") {
                     Text("\(entryCount) 条")
                 }
@@ -387,10 +417,10 @@ private struct DiagnosticsAndAboutTab: View {
             }
 
             Section("开源协议与上游致谢") {
-                Text("云析 YunX-macOS 是基于 CYQawa/YunX（commit efed58f，AGPL-3.0）构建的原生 macOS 移植版，完全遵循 GNU Affero General Public License v3.0 开源。")
+                Text("云析 YunX-macOS 是基于 CYQawa/YunX（commit ae85eb0，AGPL-3.0）构建的原生 macOS 移植版，完全遵循 GNU Affero General Public License v3.0 开源。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("随包独立的命令行磁力辅助引擎 YunXGopeedHelper 基于 GopeedLab/gopeed v2.0.0 构建，采用 GNU General Public License v3.0。")
+                Text("随包独立的命令行下载辅助引擎 YunXGopeedHelper 基于 GopeedLab/gopeed v2.0.0 构建，采用 GNU General Public License v3.0。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -398,6 +428,7 @@ private struct DiagnosticsAndAboutTab: View {
         .formStyle(.grouped)
         .onAppear {
             diagnosticEnabled = model.settings.diagnosticMode
+            fullFileSha256 = model.settings.fullFileSha256
             entryCount = DiagnosticLog.shared.snapshot().count
         }
     }

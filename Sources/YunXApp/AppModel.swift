@@ -199,7 +199,47 @@ public final class AppModel: ObservableObject {
     @Published public var sidebarSelection: SidebarSelection? = .tab(.resolve)
     @Published public var appearanceMode: AppAppearanceMode = .system
 
+    @Published public var videoImageInfiniteScroll: Bool {
+        didSet { settings.videoImageInfiniteScroll = videoImageInfiniteScroll }
+    }
+    @Published public var fileNameMultiLine: Bool {
+        didSet { settings.fileNameMultiLine = fileNameMultiLine }
+    }
+    var fileNameLines: Int { fileNameMultiLine ? 3 : 1 }
+
+    @Published public var showMenuDownloadSpeed: Bool {
+        didSet { settings.showMenuDownloadSpeed = showMenuDownloadSpeed }
+    }
+    var menuDownloadSpeed: String {
+        guard showMenuDownloadSpeed else { return "" }
+        let speed = tasks.lazy.filter { $0.status == .downloading }.reduce(Int64(0)) { total, task in
+            total + max(0, statsById[task.id]?.speedBps ?? 0)
+        }
+        return FormattingHelpers.formatSpeed(speed)
+    }
+
+    @Published public var keepDownloadWhenLocked: Bool {
+        didSet {
+            settings.keepDownloadWhenLocked = keepDownloadWhenLocked
+            updateSleepPrevention()
+        }
+    }
+    private var downloadActivity: NSObjectProtocol?
+
+    private func updateSleepPrevention() {
+        let active = keepDownloadWhenLocked && tasks.contains { $0.status == .downloading }
+        if active && downloadActivity == nil {
+            downloadActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled], reason: "云析正在下载文件"
+            )
+        } else if !active, let downloadActivity {
+            ProcessInfo.processInfo.endActivity(downloadActivity)
+            self.downloadActivity = nil
+        }
+    }
+
     // Resolve
+    private var resolveTask: Task<UnifiedResolveOutcome, Error>?
     @Published public var linkInput: String = ""
     @Published public var passcodeInput: String = ""
     @Published public var isResolving: Bool = false
@@ -257,6 +297,10 @@ public final class AppModel: ObservableObject {
 
     init(database: YunXDatabase, settings: SettingsStore, secretStore: any SecretStore) {
         notificationsEnabled = settings.downloadNotificationsEnabled
+        videoImageInfiniteScroll = settings.videoImageInfiniteScroll
+        fileNameMultiLine = settings.fileNameMultiLine
+        showMenuDownloadSpeed = settings.showMenuDownloadSpeed
+        keepDownloadWhenLocked = settings.keepDownloadWhenLocked
         let accountStore = AccountStore(database: database, secretStore: secretStore)
         let authBackupManager = AuthBackupManager(accountStore: accountStore)
         let tempCoordinator = TempTransferCoordinator(database: database, accountStore: accountStore)
@@ -332,7 +376,7 @@ public final class AppModel: ObservableObject {
                 next[t.id] = st
             }
         }
-        statsById = next
+        if statsById != next { statsById = next }
         if hasActive {
             refreshTasks()
         }
@@ -353,7 +397,10 @@ public final class AppModel: ObservableObject {
                 let active = Set(tasks.filter { $0.status == .downloading || $0.status == .pending }.map(\.id))
                 downloadNotifications.notify(updated.filter { active.contains($0.id) && ($0.status == .completed || $0.status == .failed) })
             }
-            if tasks != updated { tasks = updated }
+            if tasks != updated {
+                tasks = updated
+                updateSleepPrevention()
+            }
         } catch {
             DiagnosticLog.shared.warn(.download, "下载队列读取失败")
         }
@@ -538,15 +585,30 @@ public final class AppModel: ObservableObject {
 
         isResolving = true
         resolveError = nil
-        defer { isResolving = false }
-
+        let task = Task { [resolveService, passcodeInput] in
+            try await resolveService.resolve(input: input, passcode: passcodeInput)
+        }
+        resolveTask = task
+        defer {
+            isResolving = false
+            resolveTask = nil
+        }
         do {
-            let outcome = try await resolveService.resolve(input: input, passcode: passcodeInput)
+            let outcome = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard !task.isCancelled else { return }
             refreshHistory()
             presentOutcome(outcome)
         } catch {
-            resolveError = error.localizedDescription
+            if !task.isCancelled { resolveError = error.localizedDescription }
         }
+    }
+
+    public func cancelResolve() {
+        resolveTask?.cancel()
     }
 
     public func presentOutcome(_ outcome: UnifiedResolveOutcome) {
@@ -585,15 +647,17 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func enqueueMedia(_ media: VideoMedia, name: String? = nil) async throws {
+    public func enqueueMedia(_ media: VideoMedia, name: String? = nil, audioOnly: Bool = false) async throws {
         try await downloadManager.enqueue(
             url: media.url, fileName: name ?? media.fileName, headers: media.headers,
-            platform: DownloadPlatform.video, expectedSize: media.size, mergeAudioUrl: media.audioUrl,
-            mergeAudioHeaders: media.audioHeaders, motionUrl: media.motionUrl
+            platform: DownloadPlatform.video, expectedSize: audioOnly ? 0 : media.size,
+            mergeAudioUrl: media.audioUrl, mergeAudioHeaders: media.audioHeaders,
+            motionUrl: audioOnly ? "" : media.motionUrl, audioOnly: audioOnly
         )
     }
 
     public func clearResolveResult() {
+        cancelResolve()
         currentOutcome = nil
         resolveError = nil
     }

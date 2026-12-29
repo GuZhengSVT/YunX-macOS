@@ -555,6 +555,7 @@ public final class ChunkDownloader: @unchecked Sendable {
         parts: [URL],
         expectedDigests: [String: String],
         destinationURL: URL,
+        onFullDigest: ((String) -> Void)? = nil,
         onProgress: @Sendable (Int64) -> Void
     ) throws -> Int64 {
         try FileManager.default.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -563,6 +564,7 @@ public final class ChunkDownloader: @unchecked Sendable {
         defer { try? outHandle.close() }
 
         var totalWritten: Int64 = 0
+        var fullDigest = onFullDigest == nil ? nil : SHA256()
         for part in parts {
             if Task.isCancelled { throw CancellationError() }
             let inHandle = try FileHandle(forReadingFrom: part)
@@ -574,6 +576,7 @@ public final class ChunkDownloader: @unchecked Sendable {
                         throw CancellationError()
                     }
                     hasher.update(data: chunk)
+                    fullDigest?.update(data: chunk)
                     try outHandle.write(contentsOf: chunk)
                     totalWritten += Int64(chunk.count)
                 }
@@ -590,6 +593,7 @@ public final class ChunkDownloader: @unchecked Sendable {
             onProgress(totalWritten)
         }
         try outHandle.synchronize()
+        if let fullDigest { onFullDigest?(HashAndCipher.hexLower(Data(fullDigest.finalize()))) }
         return totalWritten
     }
 

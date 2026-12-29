@@ -91,7 +91,7 @@ private struct ZoomableImagePane: View {
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             ScrollView([.horizontal, .vertical]) {
-                AsyncAuthImage(url: url, headers: headers, cornerRadius: 0)
+                AsyncAuthImage(url: url, headers: headers, cornerRadius: 0, fit: true)
                     .scaledToFit()
                     .frame(minWidth: 780 * scale, minHeight: 500 * scale)
                     .scaleEffect(scale)
@@ -135,9 +135,10 @@ private struct ZoomableImagePane: View {
     }
 }
 
-private struct ProxyAVPlayerPane: View {
+struct ProxyAVPlayerPane: View {
     let item: PreviewMediaItem
     @State private var player: AVPlayer?
+    @State private var proxyURL: URL?
     @State private var errorMsg: String?
 
     var body: some View {
@@ -162,32 +163,48 @@ private struct ProxyAVPlayerPane: View {
         .task(id: item.id) {
             await preparePlayer()
         }
-        .onDisappear {
-            player?.pause()
-            player?.replaceCurrentItem(with: nil)
-            player = nil
-        }
+        .onDisappear { resetPlayer() }
     }
 
-    private func preparePlayer() async {
+    private func resetPlayer() {
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
+        if let proxyURL { LocalMediaProxy.shared.unregister(proxyURL) }
+        proxyURL = nil
+    }
+
+    private func preparePlayer() async {
+        resetPlayer()
         errorMsg = nil
         do {
             let entry = ProxyMediaEntry(
                 url: item.url,
                 headers: item.headers,
                 isHls: item.isHls,
+                mimeTypeHint: item.audioUrl.isEmpty ? nil : "video/mp4",
                 audioUrl: item.audioUrl.isEmpty ? nil : item.audioUrl,
                 audioHeaders: item.audioHeaders
             )
             let localURL = try await LocalMediaProxy.shared.register(entry)
-            let avPlayer = AVPlayer(url: localURL)
+            var installed = false
+            defer { if !installed { LocalMediaProxy.shared.unregister(localURL) } }
+            try Task.checkCancellation()
+            let avPlayer: AVPlayer
+            if item.audioUrl.isEmpty {
+                avPlayer = AVPlayer(url: localURL)
+            } else {
+                let composition = try await DashMuxer.previewComposition(videoURL: localURL)
+                try Task.checkCancellation()
+                avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: composition))
+            }
+            installed = true
+            proxyURL = localURL
             avPlayer.automaticallyWaitsToMinimizeStalling = true
             self.player = avPlayer
             avPlayer.play()
         } catch {
+            guard !Task.isCancelled else { return }
             errorMsg = "无法播放媒体：\(error.localizedDescription)"
         }
     }

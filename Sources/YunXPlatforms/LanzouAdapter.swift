@@ -1,5 +1,5 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ 0a651c4 (LanzouApi.kt / LanzouConstants.kt)
+// Upstream reference: CYQawa/YunX @ ae85eb0 (LanzouApi.kt / LanzouConstants.kt)
 
 import Foundation
 import YunXCore
@@ -961,8 +961,11 @@ public final class LanzouAdapter: CloudDriveAdapter, @unchecked Sendable {
         return ""
     }
 
-    private func jsVar(in html: String, name: String) -> String? {
-        firstMatch(#"(?:(?:var|let|const)\s+)?\#(name)\s*=\s*['"]([^'"]*)['"]"#, in: html)
+    // 页面可能先声明空占位、重复赋值。限定完整变量名，避免把 postsign 当成 sign。
+    func jsVar(in html: String, name: String) -> String? {
+        let key = NSRegularExpression.escapedPattern(for: name)
+        let regex = RegexHelp.compile(#"(?<![A-Za-z0-9_$])\#(key)\s*=\s*(['"])([^'"]+)\1"#)
+        return RegexHelp.allMatches(regex, in: html).last?[2]
     }
 
     private func inputValue(in html: String, name: String) -> String? {
@@ -976,7 +979,7 @@ public final class LanzouAdapter: CloudDriveAdapter, @unchecked Sendable {
         }
         let nsHtml = html as NSString
         let matches = blockRegex.matches(in: html, range: NSRange(location: 0, length: nsHtml.length))
-        guard let propRegex = try? NSRegularExpression(pattern: #"(?:['"]([A-Za-z_]\w*)['"]|([A-Za-z_]\w*))\s*:\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[A-Za-z_]\w*|\d+)"#) else {
+        guard let propRegex = try? NSRegularExpression(pattern: #"(?:['"]([A-Za-z_]\w*)['"]|([A-Za-z_]\w*))\s*:\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[A-Za-z_$][\w$]*|\d+)"#) else {
             return []
         }
         return matches.map { m in

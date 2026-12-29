@@ -263,7 +263,8 @@ public struct DownloadQueueView: View {
                     HStack {
                         Text(name)
                             .font(.headline)
-                            .lineLimit(1)
+                            .lineLimit(model.fileNameLines)
+                            .help(name)
                         Text("\(doneCount)/\(tasks.count)")
                             .font(.caption)
                             .padding(.horizontal, 6)
@@ -320,7 +321,8 @@ public struct DownloadQueueView: View {
                     HStack(spacing: 6) {
                         Text(displayTitle)
                             .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
+                            .lineLimit(model.fileNameLines)
+                            .help(displayTitle)
                         statusPill(for: task, mergePercent: mergePct)
                     }
 
@@ -362,6 +364,9 @@ public struct DownloadQueueView: View {
                 model.showToast("已复制链接")
             }
             if task.status == .completed, !task.savePath.isEmpty {
+                if let url = mediaURL(task) {
+                    Button("打开媒体文件") { openMedia(url) }
+                }
                 Button("在 Finder 中显示") {
                     NSWorkspace.shared.activateFileViewerSelecting(task.savedURLs)
                 }
@@ -437,6 +442,24 @@ public struct DownloadQueueView: View {
         return parts.joined(separator: " · ")
     }
 
+    private func mediaURL(_ task: DownloadTaskSummary) -> URL? {
+        guard let url = task.savedURLs.first, let kind = PreviewTypes.kind(of: url.lastPathComponent),
+              kind != .text else { return nil }
+        return url
+    }
+
+    private func openMedia(_ url: URL) {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else {
+            model.showError("找不到已下载的媒体文件，请检查保存位置。")
+            return
+        }
+        if !NSWorkspace.shared.open(url) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            model.showToast("没有可用的默认应用，已在 Finder 中显示文件")
+        }
+    }
+
     @ViewBuilder
     private func inlineButtons(for task: DownloadTaskSummary) -> some View {
         HStack(spacing: 6) {
@@ -461,6 +484,12 @@ public struct DownloadQueueView: View {
 
             case .completed:
                 if !task.savePath.isEmpty {
+                    if let url = mediaURL(task) {
+                        Button("打开") { openMedia(url) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("用默认应用打开媒体文件")
+                    }
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting(task.savedURLs)
                     } label: { Label("打开位置", systemImage: "folder") }

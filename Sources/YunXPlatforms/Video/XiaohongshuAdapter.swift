@@ -1,5 +1,5 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ 0a651c4 (XhsParser.kt)
+// Upstream reference: CYQawa/YunX @ ae85eb0 (XhsParser.kt)
 
 import Foundation
 import YunXCore
@@ -176,16 +176,10 @@ public final class XiaohongshuAdapter: VideoPlatformAdapter, @unchecked Sendable
         let coverUrl = fallbackCovers.first ?? ""
 
         if let videoObj = note["video"] as? [String: Any] {
-            guard let picked = pickVideo(videoObj) else {
+            let videos = videoStreams(videoObj, base: base, headers: headers)
+            guard !videos.isEmpty else {
                 throw VideoParseError(kind: .unknown, message: "检测到小红书视频笔记，但未解析出有效视频流地址")
             }
-            let media = VideoMedia(
-                kind: .video,
-                url: picked.url,
-                fileName: "\(base).mp4",
-                quality: picked.quality,
-                headers: headers
-            )
             return VideoHttpHelper.secureMediaUrls(
                 VideoParseResult(
                     platform: platform,
@@ -196,7 +190,7 @@ public final class XiaohongshuAdapter: VideoPlatformAdapter, @unchecked Sendable
                     authorAvatar: avatar,
                     coverUrl: coverUrl,
                     timestampSeconds: timestampSeconds,
-                    medias: [media],
+                    medias: videos,
                     originalUrl: link.url
                 )
             )
@@ -231,28 +225,39 @@ public final class XiaohongshuAdapter: VideoPlatformAdapter, @unchecked Sendable
         )
     }
 
-    private func pickVideo(_ videoObj: [String: Any]) -> (url: String, quality: String)? {
-        guard let media = videoObj["media"] as? [String: Any],
-              let stream = media["stream"] as? [String: Any] else {
-            return nil
-        }
-        let tiers: [(key: String, label: String)] = [
-            ("h265", "H.265"),
-            ("h264", "H.264"),
-            ("av1", "AV1"),
-            ("h266", "H.266")
-        ]
-        for tier in tiers {
-            if let list = stream[tier.key] as? [[String: Any]], let first = list.first {
-                let u = VideoHttpHelper.optString(first, "masterUrl").isEmpty
-                    ? VideoHttpHelper.optString(first, "master_url")
-                    : VideoHttpHelper.optString(first, "masterUrl")
-                if !u.isEmpty {
-                    return (u, tier.label)
-                }
+    private func videoStreams(_ video: [String: Any], base: String, headers: [String: String]) -> [VideoMedia] {
+        guard let media = video["media"] as? [String: Any],
+              let stream = media["stream"] as? [String: Any] else { return [] }
+        let codecs = [("h265", "H.265"), ("h264", "H.264"), ("av1", "AV1"), ("h266", "H.266")]
+        var streams = [(url: String, height: Int, codec: String)]()
+        var seen = Set<String>()
+        for (key, codec) in codecs {
+            for case let item as [String: Any] in stream[key] as? [Any] ?? [] {
+                let master = VideoHttpHelper.optString(item, "masterUrl")
+                let url = PlatformHelpers.ensureHttps(master.isEmpty ? VideoHttpHelper.optString(item, "master_url") : master)
+                guard let parsed = URL(string: url), parsed.scheme == "https", parsed.host != nil,
+                      seen.insert(url).inserted else { continue }
+                let height = VideoHttpHelper.optInt(item["height"])
+                streams.append((url, (144...4320).contains(height) ? height : 0, codec))
             }
         }
-        return nil
+        // 稳定排序使同分辨率保持平台的编码偏好。同一编码还可能提供多个码率。
+        streams.sort { $0.height > $1.height }
+        let heights = Dictionary(grouping: streams, by: \.height)
+        var counts: [String: Int] = [:]
+        return streams.enumerated().map { index, item in
+            let size = item.height > 0 ? "\(item.height)P" : ""
+            let shared = (heights[item.height]?.count ?? 0) > 1
+            var quality = size.isEmpty ? item.codec : (shared ? "\(size) · \(item.codec)" : size)
+            var suffix = (size.isEmpty ? "" : "\(size)_") + item.codec.replacingOccurrences(of: ".", with: "")
+            counts[suffix, default: 0] += 1
+            if let count = counts[suffix], count > 1 {
+                quality += " (\(count))"
+                suffix += "_\(count)"
+            }
+            return VideoMedia(kind: .video, url: item.url, fileName: index == 0 ? "\(base).mp4" : "\(base)_\(suffix).mp4",
+                              quality: quality, headers: headers)
+        }
     }
 
     private func resolveImages(rawImages: [String], headers: [String: String]) async -> (urls: [String], degradedCount: Int) {

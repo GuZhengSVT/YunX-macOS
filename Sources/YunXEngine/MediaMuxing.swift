@@ -8,6 +8,24 @@ import YunXCore
 
 /// B 站 DASH 音视频无损合轨与封装转换（基于 AVAssetReader + AVAssetWriter passthrough，不重编码）
 public enum DashMuxer {
+    /// 预览通过同一回环会话读取两条流，不必先下载完整文件。
+    public static func previewComposition(videoURL: URL) async throws -> AVComposition {
+        let audioURL = videoURL.deletingLastPathComponent().appendingPathComponent("audio.m4a")
+        let composition = AVMutableComposition()
+        for (url, kind) in [(videoURL, AVMediaType.video), (audioURL, AVMediaType.audio)] {
+            let asset = AVURLAsset(url: url)
+            guard let source = try await asset.loadTracks(withMediaType: kind).first,
+                  let track = composition.addMutableTrack(withMediaType: kind, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw YunXError.unsupported("未能加载 DASH 音视频轨道")
+            }
+            let range = try await source.load(.timeRange)
+            try Task.checkCancellation()
+            try track.insertTimeRange(range, of: source, at: .zero)
+            if kind == .video { track.preferredTransform = try await source.load(.preferredTransform) }
+        }
+        return composition
+    }
+
     public static func mux(
         videoURL: URL,
         audioURL: URL,

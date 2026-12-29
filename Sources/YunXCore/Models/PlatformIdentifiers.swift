@@ -111,7 +111,7 @@ public enum SharePlatform: String, CaseIterable, Codable, Sendable, Identifiable
     }
 }
 
-/// 7 家视频与图集平台标识
+/// 视频与图集平台标识
 public enum VideoPlatform: String, CaseIterable, Codable, Sendable, Identifiable {
     case douyin = "DOUYIN"
     case kuaishou = "KUAISHOU"
@@ -120,6 +120,7 @@ public enum VideoPlatform: String, CaseIterable, Codable, Sendable, Identifiable
     case bilibili = "BILIBILI"
     case xhs = "XHS"
     case pixiv = "PIXIV"
+    case wechatMP = "WECHAT_MP"
 
     public var id: String { rawValue }
 
@@ -132,6 +133,7 @@ public enum VideoPlatform: String, CaseIterable, Codable, Sendable, Identifiable
         case .bilibili: return "哔哩哔哩"
         case .xhs: return "小红书"
         case .pixiv: return "Pixiv"
+        case .wechatMP: return "微信公众号"
         }
     }
 
@@ -144,13 +146,14 @@ public enum VideoPlatform: String, CaseIterable, Codable, Sendable, Identifiable
         case .bilibili: return "bili"
         case .xhs: return "xhs"
         case .pixiv: return "pixiv"
+        case .wechatMP: return "wx"
         }
     }
 
     public var needsLogin: Bool {
         switch self {
         case .bilibili, .xhs, .pixiv: return true
-        case .douyin, .kuaishou, .weibo, .acfun: return false
+        case .douyin, .kuaishou, .weibo, .acfun, .wechatMP: return false
         }
     }
 

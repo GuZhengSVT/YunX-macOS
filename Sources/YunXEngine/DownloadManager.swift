@@ -16,6 +16,10 @@ public protocol MagnetEngineBridge: Sendable {
     func updateMaxRunning(_ maxRunning: Int) async
 }
 
+public protocol HTTPDownloadEngineBridge: MagnetEngineBridge {
+    func createTask(url: String, saveDir: URL, name: String, headers: [String: String], connections: Int) async throws -> String
+}
+
 public struct MagnetEngineTaskStatus: Sendable {
     public let status: String
     public let downloaded: Int64
@@ -108,7 +112,9 @@ public final class DownloadManager: @unchecked Sendable {
 
     public func performStartupRecovery() async {
         try? database.markInterruptedBuiltInTasksAsPaused()
-        DownloadSaver.purgeStalePendingFiles(in: settings.downloadDirectoryURL)
+        for directory in settings.activeDownloadDirectories {
+            DownloadSaver.purgeStalePendingFiles(in: directory)
+        }
         if let cleaner = tempCleaner, let tempCoordinator {
             _ = try? await tempCoordinator.reconcileOnStartup(cleaner: cleaner)
         }
@@ -266,6 +272,9 @@ public final class DownloadManager: @unchecked Sendable {
         let task = try? database.fetchTask(id: taskId)
         if let task {
             if !task.engineTaskId.isEmpty, let bridge = magnetBridge {
+                if !MagnetLink.isMagnet(task.url) {
+                    try? await bridge.startIfNeeded(downloadDir: settings.downloadDirectoryURL, maxRunning: settings.maxConcurrentDownloads)
+                }
                 try? await bridge.deleteTask(engineTaskId: task.engineTaskId)
             }
             if deleteLocalFile && !task.savePath.isEmpty {
@@ -302,6 +311,14 @@ public final class DownloadManager: @unchecked Sendable {
                 return false
             }
         }
+        if !task.engineTaskId.isEmpty && !MagnetLink.isMagnet(task.url) {
+            guard let bridge = magnetBridge else { return false }
+            do {
+                try await bridge.startIfNeeded(downloadDir: settings.downloadDirectoryURL, maxRunning: settings.maxConcurrentDownloads)
+                try await bridge.deleteTask(engineTaskId: task.engineTaskId)
+            } catch { return false }
+            task.engineTaskId = ""
+        }
         try? FileManager.default.removeItem(at: chunkDir(taskId: taskId))
         task.status = .pending
         task.downloadedSize = 0
@@ -330,7 +347,7 @@ public final class DownloadManager: @unchecked Sendable {
         guard let initialTask = try? database.fetchTask(id: taskId) else { return }
         if initialTask.status == .completed { return }
 
-        if MagnetLink.isMagnet(initialTask.url) || !initialTask.engineTaskId.isEmpty {
+        if MagnetLink.isMagnet(initialTask.url) {
             await runMagnetViaBridge(taskId: taskId)
             return
         }
@@ -340,8 +357,11 @@ public final class DownloadManager: @unchecked Sendable {
         while true {
             if Task.isCancelled { return }
             do {
-                try await awaitConcurrencySlot(excluding: taskId)
-                try await runBuiltInTask(taskId: taskId, retry: attempt)
+                // 已在运行的引擎任务恢复轮询时占有原来的槽位。
+                if initialTask.engineTaskId.isEmpty || initialTask.status != .downloading {
+                    try await awaitConcurrencySlot(excluding: taskId)
+                }
+                try await runFileTask(taskId: taskId, retry: attempt)
                 return
             } catch is CancellationError {
                 return
@@ -376,7 +396,7 @@ public final class DownloadManager: @unchecked Sendable {
         }
     }
 
-    private func runBuiltInTask(taskId: Int64, retry: Int) async throws {
+    private func runFileTask(taskId: Int64, retry: Int) async throws {
         guard var task = try database.fetchTask(id: taskId), task.status == .downloading else { return }
         if let tempCoordinator {
             try? tempCoordinator.markTaskUsage(taskId: taskId, usage: .activeDownload)
@@ -421,6 +441,14 @@ public final class DownloadManager: @unchecked Sendable {
         }
         if task.url.lowercased().contains(".m3u8") || task.url.lowercased().contains(".m3u") {
             try await runHlsTask(task: &task, headers: headers, startWall: startWall)
+            return
+        }
+
+        if !task.engineTaskId.isEmpty || shouldUseGopeedHTTP(task) {
+            guard let bridge = magnetBridge as? HTTPDownloadEngineBridge else {
+                throw YunXError.unsupported("Gopeed 下载引擎不可用")
+            }
+            try await runGopeedHTTP(task: &task, bridge: bridge, startWall: startWall)
             return
         }
 
@@ -742,6 +770,16 @@ public final class DownloadManager: @unchecked Sendable {
         )
     }
 
+    private func destination(for name: String, paired: Bool = false) throws -> DownloadDestination {
+        let base = settings.downloadDirectory(for: name, paired: paired)
+        do {
+            return try DownloadSaver.prepareDestination(baseDir: base, relativeFileName: name)
+        } catch let error as CocoaError where base != settings.downloadDirectoryURL && error.code == .fileWriteNoPermission {
+            DiagnosticLog.shared.warn(.download, "无法写入媒体目录，已改用下载目录")
+            return try DownloadSaver.prepareDestination(baseDir: settings.downloadDirectoryURL, relativeFileName: name)
+        }
+    }
+
     private func finishMergingParts(
         task: inout DownloadTaskRecord,
         parts: [URL],
@@ -753,7 +791,7 @@ public final class DownloadManager: @unchecked Sendable {
             throw YunXError.network("无可合并的数据分片")
         }
         let correctedName = MediaTypeSniffer.correctImageName(firstPartURL: first, fileName: task.fileName)
-        let dest = try DownloadSaver.prepareDestination(baseDir: settings.downloadDirectoryURL, relativeFileName: correctedName)
+        let dest = try destination(for: correctedName)
         let taskId = task.id
         let lastEmitAt = LockedBox<Int64>(0)
 
@@ -761,10 +799,14 @@ public final class DownloadManager: @unchecked Sendable {
         notifyChanged()
 
         do {
+            let logDigest: ((String) -> Void)? = settings.diagnosticMode && settings.fullFileSha256 ? { digest in
+                DiagnosticLog.shared.info(.download, "任务 \(taskId) SHA-256=\(digest)")
+            } : nil
             let written = try chunkDownloader.mergeChunksToDestination(
                 parts: parts,
                 expectedDigests: expectedDigests,
-                destinationURL: dest.stagingURL
+                destinationURL: dest.stagingURL,
+                onFullDigest: logDigest
             ) { [weak self] doneBytes in
                 guard let self, expectedTotal > 0 else { return }
                 let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -826,7 +868,7 @@ public final class DownloadManager: @unchecked Sendable {
     }
 
     private func runHlsTask(task: inout DownloadTaskRecord, headers: [String: String], startWall: TimeInterval) async throws {
-        let dest = try DownloadSaver.prepareDestination(baseDir: settings.downloadDirectoryURL, relativeFileName: task.fileName)
+        let dest = try destination(for: task.fileName)
         let taskId = task.id
         do {
             let written = try await hlsDownloader.download(
@@ -857,7 +899,7 @@ public final class DownloadManager: @unchecked Sendable {
         try await streamUrlToFile(taskId: taskId, url: task.url, headers: headers, destURL: videoTemp)
         try await streamUrlToFile(taskId: taskId, url: task.mergeAudioUrl, headers: task.parsedAudioHeaders.isEmpty ? headers : task.parsedAudioHeaders, destURL: audioTemp)
 
-        let dest = try DownloadSaver.prepareDestination(baseDir: settings.downloadDirectoryURL, relativeFileName: task.fileName)
+        let dest = try destination(for: task.fileName)
         updateLiveStats(taskId: taskId, stats: DownloadStats(mergePercent: 0))
         notifyChanged()
 
@@ -894,11 +936,12 @@ public final class DownloadManager: @unchecked Sendable {
 
         try Task.checkCancellation()
         task.fileName = (task.fileName as NSString).deletingPathExtension + ".jpg"
-        let dest = try DownloadSaver.prepareDestination(baseDir: settings.downloadDirectoryURL, relativeFileName: task.fileName)
+        let paired = settings.vivoMotionPair
+        let dest = try destination(for: task.fileName, paired: paired)
         defer { dest.abort() }
         let savedURL: URL
         var written: Int64 = 0
-        if settings.vivoMotionPair {
+        if paired {
             let video = dest.stagingURL.deletingPathExtension().appendingPathExtension("mp4")
             defer { try? FileManager.default.removeItem(at: video) }
             try MotionPhotoWriter.writeVivoPair(stillURL: stillTemp, motionURL: finalMotion,
@@ -923,7 +966,7 @@ public final class DownloadManager: @unchecked Sendable {
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workDir) }
 
-        let dest = try DownloadSaver.prepareDestination(baseDir: settings.downloadDirectoryURL, relativeFileName: task.fileName)
+        let dest = try destination(for: task.fileName)
         do {
             if !task.mergeAudioUrl.isEmpty {
                 try await streamUrlToFile(
@@ -987,6 +1030,86 @@ public final class DownloadManager: @unchecked Sendable {
                 throw YunXError.network("流式下载失败: \(LogRedactor.url(url))")
             }
             try await Task.sleep(nanoseconds: UInt64(1200 * attempt) * 1_000_000)
+        }
+    }
+
+    // 保留现有分片计划和带账号凭据的请求，避免把登录信息另外写入引擎数据库。
+    func shouldUseGopeedHTTP(_ task: DownloadTaskRecord) -> Bool {
+        guard settings.gopeedHTTPEnabled, !settings.proxyEnabled, settings.downloadSpeedLimitBps == 0,
+              let bridge = magnetBridge as? HTTPDownloadEngineBridge, bridge.isAvailable,
+              task.chunkCount == 0, task.plannedTotalSize == 0, task.downloadedSize == 0,
+              !task.audioOnly, task.motionUrl.isEmpty, task.mergeAudioUrl.isEmpty,
+              task.fallbackUrl.isEmpty, task.parsedAltSources.isEmpty,
+              task.platform != DownloadPlatform.github,
+              !(task.platform == DownloadPlatform.baidu && settings.baiduP2P.enabled),
+              let url = URL(string: task.url), let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), url.host != nil, url.user == nil, url.password == nil,
+              !task.url.lowercased().contains(".m3u") else { return false }
+        let allowed = ["user-agent", "referer", "accept", "accept-language", "origin"]
+        return task.parsedHeaders.keys.allSatisfy { allowed.contains($0.lowercased()) }
+    }
+
+    private func runGopeedHTTP(
+        task: inout DownloadTaskRecord, bridge: HTTPDownloadEngineBridge, startWall: TimeInterval
+    ) async throws {
+        let taskId = task.id
+        try await bridge.startIfNeeded(downloadDir: settings.downloadDirectoryURL, maxRunning: settings.maxConcurrentDownloads)
+        try Task.checkCancellation()
+        // 引擎只写独立暂存目录。最终文件沿用内置下载器的格式识别、重名避让、统计与清理。
+        let folder = chunkDir(taskId: taskId).appendingPathComponent("gopeed", isDirectory: true)
+        let file = folder.appendingPathComponent("payload.bin")
+        if task.engineTaskId.isEmpty {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let connections = settings.downloadThreads(for: task.platform)
+            // 暂停和删除需等创建请求返回并写回 ID，才能找到新建的引擎任务。
+            let id = try await Task { [url = task.url, headers = task.parsedHeaders] in
+                try await bridge.createTask(url: url, saveDir: folder, name: file.lastPathComponent,
+                                            headers: headers, connections: connections)
+            }.value
+            do {
+                try database.updateTaskEngineId(id: taskId, engineTaskId: id)
+            } catch {
+                try? await bridge.deleteTask(engineTaskId: id)
+                throw error
+            }
+            task.engineTaskId = id
+        } else {
+            let status = try await bridge.taskStatus(engineTaskId: task.engineTaskId)
+            if status.status == "pause" || status.status == "error" {
+                try await bridge.continueTask(engineTaskId: task.engineTaskId)
+            }
+        }
+
+        let engineID = task.engineTaskId
+        while true {
+            try Task.checkCancellation()
+            let progress = try await bridge.taskStatus(engineTaskId: engineID)
+            try Task.checkCancellation()
+            switch progress.status {
+            case "done":
+                let bytes = chunkDownloader.fileSize(file)
+                let expected = progress.total > 0 ? progress.total : task.totalSize
+                guard bytes > 0, expected <= 0 || expected == bytes else {
+                    throw YunXError.network("Gopeed 暂存文件缺失或大小不符，请重新下载")
+                }
+                task.engineTaskId = ""
+                try finishMergingParts(task: &task, parts: [file], expectedDigests: [:],
+                                       expectedTotal: bytes, startWall: startWall)
+                try? await bridge.deleteTask(engineTaskId: engineID)
+                return
+            case "error":
+                throw YunXError.network(progress.errorMessage.isEmpty ? "Gopeed 下载失败" : LogRedactor.line(progress.errorMessage))
+            case "pause":
+                try database.updateTaskStatus(id: taskId, status: .paused)
+                try? tempCoordinator?.markTaskUsage(taskId: taskId, usage: .pausedOrRetryable)
+                return
+            default:
+                let total = progress.total > 0 ? progress.total : task.totalSize
+                updateLiveStats(taskId: taskId, stats: DownloadStats(speedBps: progress.speed, remainMillis: -1, chunkCount: 1))
+                throttledPersistProgress(taskId: taskId, downloaded: progress.downloaded, total: total)
+                notifyChanged()
+                try await Task.sleep(for: .milliseconds(500))
+            }
         }
     }
 

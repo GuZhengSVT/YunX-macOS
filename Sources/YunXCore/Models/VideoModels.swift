@@ -16,6 +16,7 @@ public struct VideoMedia: Identifiable, Equatable, Hashable, Sendable {
     public let fileName: String
     public let size: Int64
     public let quality: String
+    public let partLabel: String
     public let headers: [String: String]
     public let isHls: Bool
     public let audioUrl: String
@@ -28,6 +29,7 @@ public struct VideoMedia: Identifiable, Equatable, Hashable, Sendable {
         fileName: String,
         size: Int64 = 0,
         quality: String = "",
+        partLabel: String = "",
         headers: [String: String] = [:],
         isHls: Bool = false,
         audioUrl: String = "",
@@ -39,6 +41,7 @@ public struct VideoMedia: Identifiable, Equatable, Hashable, Sendable {
         self.fileName = fileName
         self.size = size
         self.quality = quality
+        self.partLabel = partLabel
         self.headers = headers
         self.isHls = isHls
         self.audioUrl = audioUrl
@@ -53,6 +56,7 @@ public struct VideoMedia: Identifiable, Equatable, Hashable, Sendable {
             fileName: fileName,
             size: size,
             quality: quality,
+            partLabel: partLabel,
             headers: headers,
             isHls: isHls,
             audioUrl: audioUrl ?? self.audioUrl,
@@ -68,6 +72,7 @@ public struct VideoMedia: Identifiable, Equatable, Hashable, Sendable {
             fileName: fileName,
             size: size,
             quality: quality,
+            partLabel: partLabel,
             headers: headers,
             isHls: isHls,
             audioUrl: audioUrl,
@@ -114,6 +119,10 @@ public struct VideoParseResult: Equatable, Sendable {
         self.medias = medias
         self.originalUrl = originalUrl
         self.notice = notice
+    }
+
+    public var hasQualityOptions: Bool {
+        platform == .xhs && medias.count > 1 && medias.allSatisfy { $0.kind == .video }
     }
 
     public var isImageNote: Bool {

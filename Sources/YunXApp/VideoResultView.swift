@@ -8,21 +8,31 @@ public struct VideoResultView: View {
     @ObservedObject public var model: AppModel
     public let result: VideoParseResult
 
-    private let pageSize = 10
     @State private var currentPage = 0
+    @State private var videoIndex: Int?
+    @State private var inlineItem: PreviewMediaItem?
+
+    private var caption: String {
+        if result.platform == .wechatMP, VideoLinkParser.parse(result.originalUrl)?.kind == "direct" { return "" }
+        return result.text.isEmpty ? result.title : result.text
+    }
+    private var videoIndices: [Int] { result.medias.indices.filter { result.medias[$0].kind == .video } }
+
     @State private var isExpandedCaption = false
     @State private var isMultiSelect = false
     @State private var selectedIds: Set<String> = []
 
-    private var pageCount: Int {
-        max(1, Int(ceil(Double(result.medias.count) / Double(pageSize))))
+    private var pageSize: Int {
+        model.videoImageInfiniteScroll ? max(1, result.medias.count) : 10
     }
 
-    private var pagedItems: [(offset: Int, media: VideoMedia)] {
-        let start = currentPage * pageSize
-        let end = min(start + pageSize, result.medias.count)
-        guard start < end else { return [] }
-        return (start..<end).map { ($0, result.medias[$0]) }
+    private var pageCount: Int {
+        max(1, (result.medias.count + pageSize - 1) / pageSize)
+    }
+
+    private var visibleIndices: Range<Int> {
+        let start = min(currentPage, pageCount - 1) * pageSize
+        return start..<min(start + pageSize, result.medias.count)
     }
 
     public var body: some View {
@@ -32,7 +42,9 @@ public struct VideoResultView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    metaCard
+                    if !result.author.isEmpty || result.timestampSeconds > 0 || !caption.isEmpty {
+                        metaCard
+                    }
 
                     if let notice = result.notice, !notice.isEmpty {
                         Label(notice, systemImage: "info.circle.fill")
@@ -46,11 +58,16 @@ public struct VideoResultView: View {
                     if result.isImageNote {
                         imageGallerySection
                     } else {
+                        if let index = videoIndex ?? videoIndices.first {
+                            inlinePreview(at: index)
+                        }
                         videoAndMixedSection
                     }
                 }
                 .padding(20)
             }
+            .id(currentPage)
+            .onChange(of: model.videoImageInfiniteScroll) { _, _ in currentPage = 0 }
 
             Divider()
             bottomActionBar
@@ -72,7 +89,7 @@ public struct VideoResultView: View {
                 Text(result.title.isEmpty ? "\(result.platform.displayName)作品" : result.title)
                     .font(.headline)
                     .lineLimit(1)
-                Text("共 \(result.medias.count) 个媒体项")
+                Text(result.hasQualityOptions ? "1 个视频 · \(result.medias.count) 种画质，按分辨率从高到低排列" : "共 \(result.medias.count) 个媒体项")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -86,7 +103,7 @@ public struct VideoResultView: View {
                 }
                 .disabled(saved)
             }
-            if result.isImageNote {
+            if result.medias.count > 1 {
                 Toggle(isOn: $isMultiSelect) {
                     Label("多选", systemImage: "checklist")
                 }
@@ -110,10 +127,10 @@ public struct VideoResultView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if !result.text.isEmpty {
+                if !caption.isEmpty {
                     Button("复制文案") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(result.text, forType: .string)
+                        NSPasteboard.general.setString(caption, forType: .string)
                         model.showToast("文案已复制")
                     }
                     .buttonStyle(.bordered)
@@ -121,9 +138,9 @@ public struct VideoResultView: View {
                 }
             }
 
-            if !result.text.isEmpty {
-                let isLong = result.text.count > 90
-                Text(result.text)
+            if !caption.isEmpty {
+                let isLong = caption.count > 90
+                Text(caption)
                     .font(.callout)
                     .lineLimit(isExpandedCaption || !isLong ? nil : 3)
                     .textSelection(.enabled)
@@ -143,9 +160,8 @@ public struct VideoResultView: View {
     private var imageGallerySection: some View {
         VStack(spacing: 14) {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                ForEach(pagedItems, id: \.media.id) { entry in
-                    let idx = entry.offset
-                    let media = entry.media
+                ForEach(visibleIndices, id: \.self) { idx in
+                    let media = result.medias[idx]
                     ZStack(alignment: .topLeading) {
                         AsyncAuthImage(url: media.url, headers: media.headers, cornerRadius: 10)
                             .aspectRatio(1, contentMode: .fit)
@@ -219,10 +235,68 @@ public struct VideoResultView: View {
         }
     }
 
+    private func inlinePreview(at index: Int) -> some View {
+        let media = result.medias[index]
+        return VStack(spacing: 8) {
+            Color.black
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .overlay {
+                    if let inlineItem {
+                        ProxyAVPlayerPane(item: inlineItem)
+                    } else {
+                        if !result.coverUrl.isEmpty {
+                            AsyncAuthImage(url: result.coverUrl, headers: media.headers, cornerRadius: 0, fit: true)
+                        }
+                        Button {
+                            inlineItem = previewItem(media)
+                        } label: {
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 48)).foregroundStyle(.white, .black.opacity(0.55))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("播放视频")
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .frame(maxWidth: 520)
+            if videoIndices.count > 1 {
+                HStack {
+                    Picker(result.hasQualityOptions ? "清晰度" : "视频", selection: Binding(
+                        get: { index },
+                        set: { next in
+                            videoIndex = next
+                            if inlineItem != nil { inlineItem = previewItem(result.medias[next]) }
+                        }
+                    )) {
+                        ForEach(videoIndices, id: \.self) { i in
+                            let item = result.medias[i]
+                            let name = item.partLabel.isEmpty ? item.fileName : item.partLabel
+                            Text(result.hasQualityOptions ? item.quality : name).tag(i)
+                        }
+                    }
+                    Button("下载当前项") { Task { await downloadSingle(media) } }
+                }
+                .frame(maxWidth: 520)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private var videoAndMixedSection: some View {
-        VStack(spacing: 10) {
-            ForEach(Array(result.medias.enumerated()), id: \.element.id) { idx, media in
+        LazyVStack(spacing: 10) {
+            ForEach(result.medias.indices, id: \.self) { idx in
+                let media = result.medias[idx]
                 HStack(spacing: 12) {
+                    if isMultiSelect {
+                        Toggle(media.fileName, isOn: Binding(
+                            get: { selectedIds.contains(media.id) },
+                            set: { selected in
+                                if selected { selectedIds.insert(media.id) } else { selectedIds.remove(media.id) }
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .labelsHidden()
+                    }
                     if !result.coverUrl.isEmpty && media.kind == .video {
                         AsyncAuthImage(url: result.coverUrl, headers: media.headers, cornerRadius: 6, placeholderSymbol: "film")
                             .frame(width: 72, height: 48)
@@ -235,11 +309,13 @@ public struct VideoResultView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(media.fileName)
+                        Text(media.partLabel.isEmpty ? media.fileName : media.partLabel)
                             .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
+                            .lineLimit(model.fileNameLines)
+                            .truncationMode(.middle)
+                            .help(media.fileName)
                         HStack(spacing: 8) {
-                            Text(media.kind.rawValue)
+                            Text(media.kind == .video ? "视频" : (media.kind == .audio ? "音频" : "图片"))
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
@@ -302,7 +378,7 @@ public struct VideoResultView: View {
 
     private var bottomActionBar: some View {
         HStack {
-            if isMultiSelect && result.isImageNote {
+            if isMultiSelect {
                 Button(selectedIds.count == result.medias.count ? "取消全选" : "全选 (\(result.medias.count))") {
                     if selectedIds.count == result.medias.count {
                         selectedIds.removeAll()
@@ -322,10 +398,16 @@ public struct VideoResultView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("下载全部 (\(result.medias.count))") {
-                    Task { await downloadBatch(result.medias) }
+                if result.hasQualityOptions, let best = result.medias.first {
+                    Button("下载全部画质") { Task { await downloadBatch(result.medias) } }
+                    Button("下载最高画质 · \(best.quality)") { Task { await downloadSingle(best) } }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button("下载全部 (\(result.medias.count))") {
+                        Task { await downloadBatch(result.medias) }
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.borderedProminent)
             }
         }
         .padding(.horizontal, 16)
@@ -337,27 +419,20 @@ public struct VideoResultView: View {
         if selectedIds.contains(id) { selectedIds.remove(id) } else { selectedIds.insert(id) }
     }
 
-    private func openGalleryPreview(startAt idx: Int) {
-        let items = result.medias.map { media -> PreviewMediaItem in
-            if !media.motionUrl.isEmpty {
-                return PreviewMediaItem(
-                    title: media.fileName,
-                    kind: .video,
-                    url: media.motionUrl,
-                    headers: media.headers
-                )
-            }
-            let kind: PreviewKind = media.kind == .audio ? .audio : (media.kind == .video ? .video : .image)
-            return PreviewMediaItem(
-                title: media.fileName,
-                kind: kind,
-                url: media.url,
-                headers: media.headers,
-                isHls: media.isHls,
-                audioUrl: media.audioUrl,
-                audioHeaders: media.audioHeaders
-            )
+    private func previewItem(_ media: VideoMedia) -> PreviewMediaItem {
+        if !media.motionUrl.isEmpty {
+            return PreviewMediaItem(title: media.fileName, kind: .video, url: media.motionUrl, headers: media.headers)
         }
+        let kind: PreviewKind = media.kind == .audio ? .audio : (media.kind == .video ? .video : .image)
+        return PreviewMediaItem(
+            title: media.fileName, kind: kind, url: media.url, headers: media.headers,
+            isHls: media.isHls, audioUrl: media.audioUrl, audioHeaders: media.audioHeaders
+        )
+    }
+
+    private func openGalleryPreview(startAt idx: Int) {
+        inlineItem = nil
+        let items = result.medias.map(previewItem)
         model.activePreview = PreviewSession(
             items: items,
             initialIndex: idx,
@@ -378,17 +453,7 @@ public struct VideoResultView: View {
             name = media.fileName
         }
         do {
-            _ = try await model.downloadManager.enqueue(
-                url: audioOnly && !media.audioUrl.isEmpty ? media.audioUrl : media.url,
-                fileName: name,
-                headers: audioOnly && !media.audioHeaders.isEmpty ? media.audioHeaders : media.headers,
-                platform: DownloadPlatform.video,
-                expectedSize: audioOnly ? 0 : media.size,
-                mergeAudioUrl: audioOnly ? "" : media.audioUrl,
-                mergeAudioHeaders: audioOnly ? [:] : media.audioHeaders,
-                motionUrl: audioOnly ? "" : media.motionUrl,
-                audioOnly: audioOnly
-            )
+            try await model.enqueueMedia(media, name: name, audioOnly: audioOnly)
             model.refreshTasks()
             model.showToast("已加入下载队列：\(name)")
         } catch {

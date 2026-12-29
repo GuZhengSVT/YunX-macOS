@@ -490,7 +490,8 @@ public struct PersonalDriveBrowserView: View {
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(file.fname)
-                            .lineLimit(1)
+                            .lineLimit(model.fileNameLines)
+                            .help(file.fname)
                         HStack(spacing: 8) {
                             if !file.isdir && file.fsize > 0 {
                                 Text(FormattingHelpers.formatBytes(file.fsize))

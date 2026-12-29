@@ -2,7 +2,7 @@
 
 import Foundation
 
-/// 统一管理 10 家云盘账号、7 家视频平台账号、GitHub Token 及持久化设备指纹（元数据入 SQLite，密钥入 Keychain）
+/// 统一管理 10 家云盘账号、视频平台账号、GitHub Token 及持久化设备指纹（元数据入 SQLite，密钥入 Keychain）
 public final class AccountStore: @unchecked Sendable {
     public let database: YunXDatabase
     public let secretStore: SecretStore

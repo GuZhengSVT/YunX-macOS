@@ -30,6 +30,7 @@ public enum VideoHttpHelper {
         } catch let e as VideoParseError {
             throw e
         } catch {
+            try Task.checkCancellation()
             throw VideoParseError(kind: .network, message: "\(what)网络请求失败：\(error.localizedDescription)")
         }
         try requireSuccess(resp, what: what)
@@ -63,6 +64,7 @@ public enum VideoHttpHelper {
         } catch let e as VideoParseError {
             throw e
         } catch {
+            try Task.checkCancellation()
             throw VideoParseError(kind: .network, message: "\(what)网络请求失败：\(error.localizedDescription)")
         }
         try requireSuccess(resp, what: what)
@@ -212,6 +214,7 @@ public enum VideoHttpHelper {
                 fileName: m.fileName,
                 size: m.size,
                 quality: m.quality,
+                partLabel: m.partLabel,
                 headers: m.headers,
                 isHls: m.isHls,
                 audioUrl: m.audioUrl.isEmpty ? "" : PlatformHelpers.ensureHttps(m.audioUrl),

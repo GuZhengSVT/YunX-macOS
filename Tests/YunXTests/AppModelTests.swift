@@ -38,6 +38,48 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(app.notificationsEnabled)
     }
 
+    func testMediaPreferencesPersistAndMenuCountsRunningTasks() throws {
+        let app = try model()
+        XCTAssertTrue(app.videoImageInfiniteScroll)
+        XCTAssertEqual(app.fileNameLines, 1)
+        app.videoImageInfiniteScroll = false
+        app.fileNameMultiLine = true
+        let restored = AppModel(database: app.database, settings: app.settings, secretStore: InMemorySecretStore())
+        XCTAssertFalse(restored.videoImageInfiniteScroll)
+        XCTAssertEqual(restored.fileNameLines, 3)
+        let a = try app.database.insertTask(.init(url: "https://example.test/a", fileName: "a", status: .downloading))
+        let b = try app.database.insertTask(.init(url: "https://example.test/b", fileName: "b", status: .paused))
+        let c = try app.database.insertTask(.init(url: "https://example.test/c", fileName: "c", status: .downloading))
+        app.refreshTasks()
+        app.statsById = [a: .init(speedBps: 1024), b: .init(speedBps: 1000), c: .init(speedBps: 2048)]
+        XCTAssertEqual(app.menuDownloadSpeed, "3.0 KB/s")
+        app.showMenuDownloadSpeed = false
+        XCTAssertEqual(app.menuDownloadSpeed, "")
+        XCTAssertFalse(app.settings.showMenuDownloadSpeed)
+    }
+
+    func testVideoResultsLayout() async throws {
+        _ = NSApplication.shared
+        let app = try model()
+        let videos = ["1080P · H.265", "1080P · H.264", "720P"].enumerated().map { i, quality in
+            VideoMedia(kind: .video, url: "https://example.test/\(i)", fileName: "海边散步_\(i).mp4", quality: quality)
+        }
+        let result = VideoParseResult(platform: .xhs, title: "海边散步", text: "周末在海边拍的一段视频",
+                                      author: "示例作者", medias: videos, originalUrl: "https://www.xiaohongshu.com/explore/1234567890")
+        app.presentOutcome(.video(result))
+        try await checkLayout(MainSidebarView(model: app), width: 1020, height: 680, name: "quality")
+        let wechat = VideoParseResult(platform: .wechatMP, title: "微信视频直链", medias: [videos[0]],
+                                      originalUrl: "https://mpvideo.qpic.cn/demo")
+        app.presentOutcome(.video(wechat))
+        try await checkLayout(MainSidebarView(model: app), width: 1020, height: 680, name: "wechat")
+    }
+
+    func testSettingsLayout() async throws {
+        _ = NSApplication.shared
+        let app = try model()
+        try await checkLayout(SettingsView(model: app), width: 680, height: 520, name: "settings")
+    }
+
     func testHistoryAndQuickPanelLayout() async throws {
         _ = NSApplication.shared
         let app = try model()
@@ -59,9 +101,10 @@ final class AppModelTests: XCTestCase {
         let host = NSHostingView(rootView: content.frame(width: width, height: height)
             .background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme, .light))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .aqua)
         window.isReleasedWhenClosed = false
+        host.frame = NSRect(x: 0, y: 0, width: width, height: height)
         window.contentView = host
         defer { window.close() }
         host.layoutSubtreeIfNeeded()

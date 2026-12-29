@@ -54,6 +54,7 @@ public final class LocalMediaProxy: @unchecked Sendable {
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let newListener = try NWListener(using: params, on: .any)
 
         let boundPort: UInt16 = try await withCheckedThrowingContinuation { cont in
@@ -108,12 +109,19 @@ public final class LocalMediaProxy: @unchecked Sendable {
         let ext: String
         if entry.isHls {
             ext = "m3u8"
+        } else if entry.audioUrl != nil {
+            ext = "mp4"
         } else if let pathExt = URL(string: entry.url)?.pathExtension, !pathExt.isEmpty, pathExt.count <= 5 {
             ext = pathExt
         } else {
             ext = "mp4"
         }
         return URL(string: "http://127.0.0.1:\(p)/media/\(token)/stream.\(ext)")!
+    }
+
+    public func unregister(_ url: URL) {
+        let token = url.deletingLastPathComponent().lastPathComponent
+        state.withLock { $0.entries.removeValue(forKey: token) }
     }
 
     public func unregisterAll() {
@@ -196,12 +204,21 @@ public final class LocalMediaProxy: @unchecked Sendable {
             return
         }
 
-        if pathParts.count >= 3 && pathParts[2] == "sub",
+        if pathParts.count == 3 && pathParts[2] == "audio.m4a",
+           let audio = entry.audioUrl, let targetURL = URL(string: audio) {
+            await relayUpstream(targetURL: targetURL, method: method,
+                                headers: entry.audioHeaders.isEmpty ? entry.headers : entry.audioHeaders,
+                                rangeHeader: reqHeaders["range"], rewriteHlsWithToken: nil,
+                                mimeOverride: "audio/mp4", connection: connection)
+            return
+        }
+
+        if entry.isHls, pathParts.count >= 3 && pathParts[2] == "sub",
            let comps = URLComponents(string: "http://localhost\(targetPath)"),
            let encoded = comps.queryItems?.first(where: { $0.name == "u" })?.value,
            let urlData = HashAndCipher.base64UrlDecode(encoded),
            let targetStr = String(data: urlData, encoding: .utf8),
-           let targetURL = URL(string: targetStr),
+           let targetURL = try? HlsRequestPolicy.initialURL(targetStr),
            let originURL = URL(string: entry.url) {
             let scopedHeaders = HlsRequestPolicy.headers(for: targetURL, credentialOrigin: originURL, headers: entry.headers)
             await relayUpstream(
@@ -275,7 +292,8 @@ public final class LocalMediaProxy: @unchecked Sendable {
             if !acceptRanges.isEmpty { outHeaders.append(("Accept-Ranges", acceptRanges)) }
             let contentRange = resp.header("Content-Range")
             if !contentRange.isEmpty { outHeaders.append(("Content-Range", contentRange)) }
-            outHeaders.append(("Content-Length", String(bodyData.count)))
+            let length = method == "HEAD" ? Int(resp.header("Content-Length")) ?? 0 : bodyData.count
+            outHeaders.append(("Content-Length", String(length)))
             outHeaders.append(("Connection", "close"))
 
             let statusText = resp.statusCode == 206 ? "206 Partial Content" : "\(resp.statusCode) OK"

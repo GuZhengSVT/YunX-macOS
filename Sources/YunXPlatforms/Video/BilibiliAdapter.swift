@@ -1,5 +1,5 @@
 // YunX-macOS - Native macOS port of YunX (AGPL-3.0)
-// Upstream reference: CYQawa/YunX @ 0a651c4 (BilibiliParser.kt)
+// Upstream reference: CYQawa/YunX @ ae85eb0 (BilibiliParser.kt)
 
 import CoreFoundation
 import Foundation
@@ -60,11 +60,22 @@ public final class BilibiliAdapter: VideoPlatformAdapter, @unchecked Sendable {
         }
 
         let bvid = VideoHttpHelper.optString(data, "bvid").isEmpty ? link.id : VideoHttpHelper.optString(data, "bvid")
-        let pages = data["pages"] as? [[String: Any]] ?? []
-        var cid = PlatformHelpers.jsonInt64(pages.first?["cid"])
-        if cid == 0 { cid = PlatformHelpers.jsonInt64(data["cid"]) }
-        guard cid > 0 else {
-            throw VideoParseError(kind: .unknown, message: "未获取到 B 站视频分 P CID")
+        let pages = data["pages"] as? [Any] ?? []
+        var parts = [(page: Int, cid: Int64, title: String)]()
+        for (index, value) in pages.enumerated() {
+            guard let page = value as? [String: Any] else { continue }
+            let cid = PlatformHelpers.jsonInt64(page["cid"])
+            guard cid > 0 else { continue }
+            let number = VideoHttpHelper.optInt(page["page"])
+            let name = DownloadPathPolicy.sanitizeName(VideoHttpHelper.optString(page, "part"))
+            parts.append((number > 0 ? number : index + 1, cid, String(name.prefix(24))))
+        }
+        if parts.isEmpty {
+            let cid = PlatformHelpers.jsonInt64(data["cid"])
+            guard cid > 0 else {
+                throw VideoParseError(kind: .unknown, message: "未获取到 B 站视频分 P CID")
+            }
+            parts.append((1, cid, ""))
         }
 
         let title = VideoHttpHelper.optString(data, "title")
@@ -78,15 +89,36 @@ public final class BilibiliAdapter: VideoPlatformAdapter, @unchecked Sendable {
         let base = VideoHttpHelper.fileBase(title: title, platform: platform, id: bvid)
 
         var medias: [VideoMedia] = []
-        if !cleanCookie.isEmpty,
-           let dashMedia = await tryFetchDash(bvid: bvid, cid: cid, fileBase: base, headers: headers) {
-            medias.append(dashMedia)
+        var failed: [String] = []
+        var firstError: Error?
+        for part in parts {
+            try Task.checkCancellation()
+            let suffix = part.title.isEmpty ? "" : "_\(part.title)"
+            let label = parts.count > 1 ? "P\(part.page)\(suffix)" : ""
+            let fileBase = label.isEmpty ? base : "\(base)_\(label)"
+            do {
+                if !cleanCookie.isEmpty, let dash = await tryFetchDash(
+                    bvid: bvid, cid: part.cid, fileBase: fileBase, partLabel: label, headers: headers
+                ) {
+                    medias.append(dash)
+                } else {
+                    try Task.checkCancellation()
+                    medias.append(try await fetchProgressive(
+                        bvid: bvid, cid: part.cid, fileBase: fileBase, partLabel: label, headers: headers
+                    ))
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                if firstError == nil { firstError = error }
+                failed.append("P\(part.page)")
+            }
         }
-
-        if medias.isEmpty {
-            let progressive = try await fetchProgressive(bvid: bvid, cid: cid, fileBase: base, headers: headers)
-            medias.append(progressive)
-        }
+        try Task.checkCancellation()
+        if medias.isEmpty, let firstError { throw firstError }
+        let skipped = failed.prefix(10).joined(separator: "、") + (failed.count > 10 ? " 等 \(failed.count) P" : "")
+        let notice = failed.isEmpty ? nil : "\(skipped) 解析失败，已列出其余 \(medias.count) P。"
 
         return VideoHttpHelper.secureMediaUrls(
             VideoParseResult(
@@ -99,12 +131,13 @@ public final class BilibiliAdapter: VideoPlatformAdapter, @unchecked Sendable {
                 coverUrl: cover,
                 timestampSeconds: pubdate,
                 medias: medias,
-                originalUrl: link.url
+                originalUrl: "https://www.bilibili.com/video/\(bvid)",
+                notice: notice
             )
         )
     }
 
-    private func tryFetchDash(bvid: String, cid: Int64, fileBase: String, headers: [String: String]) async -> VideoMedia? {
+    private func tryFetchDash(bvid: String, cid: Int64, fileBase: String, partLabel: String, headers: [String: String]) async -> VideoMedia? {
         guard let url = URL(string: "https://api.bilibili.com/x/player/playurl?bvid=\(bvid)&cid=\(cid)&qn=120&fnval=4048&fnver=0&fourk=1") else {
             return nil
         }
@@ -131,13 +164,14 @@ public final class BilibiliAdapter: VideoPlatformAdapter, @unchecked Sendable {
             url: vUrl,
             fileName: "\(fileBase).mp4",
             quality: "DASH \(label)",
+            partLabel: partLabel,
             headers: headers,
             audioUrl: aUrl,
             audioHeaders: headers
         )
     }
 
-    private func fetchProgressive(bvid: String, cid: Int64, fileBase: String, headers: [String: String]) async throws -> VideoMedia {
+    private func fetchProgressive(bvid: String, cid: Int64, fileBase: String, partLabel: String, headers: [String: String]) async throws -> VideoMedia {
         guard let url = URL(string: "https://api.bilibili.com/x/player/playurl?bvid=\(bvid)&cid=\(cid)&qn=80&fnval=1&fnver=0&fourk=1&platform=html5&high_quality=1") else {
             throw VideoParseError(kind: .unknown, message: "B 站播放地址构造失败")
         }
@@ -160,6 +194,7 @@ public final class BilibiliAdapter: VideoPlatformAdapter, @unchecked Sendable {
             fileName: "\(fileBase).mp4",
             size: size,
             quality: qualityName(qn),
+            partLabel: partLabel,
             headers: headers
         )
     }
